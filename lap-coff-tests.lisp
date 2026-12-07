@@ -1,0 +1,90 @@
+;;; -*- mode: lisp; -*-
+
+(in-package "LAP")
+
+(fiveam:in-suite lap-suite)
+
+(defun read-object (pathname)
+  (with-open-file (stream pathname :element-type '(unsigned-byte 8))
+    (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
+      (read-sequence bytes stream)
+      bytes)))
+
+(defun u16 (bytes offset)
+  (logior (aref bytes offset) (ash (aref bytes (+ offset 1)) 8)))
+
+(defun u32 (bytes offset)
+  (logior (u16 bytes offset) (ash (u16 bytes (+ offset 2)) 16)))
+
+(defun section-name (bytes offset)
+  (string-right-trim '(#\Nul) (map 'string #'code-char (subseq bytes offset (+ offset 8)))))
+
+(defun symbol-entry (bytes symbol-table index strings)
+  "A list of (name value section class) for symbol INDEX."
+  (let* ((base (+ symbol-table (* 18 index)))
+         (name (if (zerop (u32 bytes base))
+                   (let* ((start (+ strings (u32 bytes (+ base 4))))
+                          (end (position 0 bytes :start start)))
+                     (map 'string #'code-char (subseq bytes start end)))
+                   (section-name bytes base))))
+    (list name (u32 bytes (+ base 8)) (u16 bytes (+ base 12)) (aref bytes (+ base 16)))))
+
+(fiveam:test (coff-object :suite lap-suite)
+  (let* ((program '((:global :add_one) (:label :add_one) (lea :rax (@ (+ :rcx 1))) (ret)))
+         (path (merge-pathnames "lap-coff-test.obj" (uiop:temporary-directory))))
+    (multiple-value-bind (code labels) (assemble program)
+      (emit-coff-object path :code-bytes code
+                             :symbols (program-coff-symbols program labels))
+      (let* ((bytes (read-object path))
+             (symbol-table (u32 bytes 8))
+             (strings (+ symbol-table (* 18 (u32 bytes 12)))))
+        (unwind-protect
+             (progn
+               (fiveam:is (= #x8664 (u16 bytes 0)))
+               (fiveam:is (= 1 (u16 bytes 2)))
+               (fiveam:is (zerop (u16 bytes 16)))
+               (fiveam:is (string= ".text" (section-name bytes 20)))
+               (fiveam:is (= (length code) (u32 bytes 36)))
+               (fiveam:is (= #x60500020 (u32 bytes 56)))
+               (fiveam:is (equalp code (subseq bytes (u32 bytes 40)
+                                               (+ (u32 bytes 40) (length code)))))
+               (fiveam:is (= 1 (u32 bytes 12)))
+               (fiveam:is (equal '("add_one" 0 1 2)
+                                 (let ((entry (symbol-entry bytes symbol-table 0 strings)))
+                                   (cons (string-downcase (first entry)) (rest entry)))))
+               (fiveam:is (= (length bytes) (+ strings (u32 bytes strings)))))
+          (ignore-errors (delete-file path)))))))
+
+(fiveam:test (coff-relocations-and-data :suite lap-suite)
+  (let* ((program '((call :f) (lea :rax (@ :msg)) (ret) :f :msg))
+         (path (merge-pathnames "lap-coff-test2.obj" (uiop:temporary-directory)))
+         (output nil))
+    (multiple-value-bind (code labels) (assemble program)
+      (emit-coff-object path :code-bytes code
+                             :symbols (append (program-coff-symbols program labels)
+                                              '((:long_data_symbol 4 :external :data)))
+                             :relocations '((1 :printf_like_external_function :rel32)
+                                            (8 :msg :rip 0)
+                                            (12 :abs_target :addr64))
+                             :data-bytes #(1 2 3 4 5))
+      (setf output (read-object path))
+      (ignore-errors (delete-file path))
+      (let* ((symbol-table (u32 output 8))
+             (count (u32 output 12))
+             (strings (+ symbol-table (* 18 count)))
+             (relocation-pointer (u32 output 44)))
+        (fiveam:is (= 2 (u16 output 2)))
+        (fiveam:is (string= ".data" (section-name output 60)))
+        (fiveam:is (= #xC0300040 (u32 output 96)))
+        (fiveam:is (= 3 (u16 output 52)))
+        (fiveam:is (equal '(#x0004 #x0004 #x0001)
+                          (loop for i below 3
+                                collect (u16 output (+ relocation-pointer (* 10 i) 8)))))
+        (fiveam:is (equal '("long_data_symbol" 4 2 2)
+                          (let ((entry (symbol-entry output symbol-table 2 strings)))
+                            (cons (string-downcase (first entry)) (rest entry)))))
+        (fiveam:is (equal '("PRINTF_LIKE_EXTERNAL_FUNCTION" 0 0 2)
+                          (symbol-entry output symbol-table 3 strings)))
+        (fiveam:is (= (+ symbol-table (* 18 count) (u32 output strings))
+                      (length output)))))))
+

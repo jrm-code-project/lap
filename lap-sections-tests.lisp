@@ -1,0 +1,38 @@
+;;; -*- mode: lisp; -*-
+
+(in-package "LAP")
+
+(fiveam:in-suite lap-suite)
+
+(fiveam:test (data-directives :suite lap-suite)
+  (fiveam:is (equalp #(0 0 0) (assemble '((:data :zero 3)))))
+  (fiveam:is (equalp #(5 0 0 0 0 0 0 0 0) (assemble '((:data :dword (:diff :b :a)) :a (:data :zero 5) :b))))
+  (fiveam:is (equalp #(4 0 0 0 0 0 0 0) (assemble '((:data :dword (:rel :x)) (:data :zero 4) :x)))))
+
+(fiveam:test (sections-object :suite lap-suite)
+  (let* ((program '((:section :text) (:global :f) (:type :f :function)
+                    :f (call :g) (ret)
+                    (:section :data) (:local :tbl) :tbl (:data :qword :f)
+                    (:section :bss) :buf (:bss 64)))
+         (path (merge-pathnames "lap-sections-test.obj" (uiop:temporary-directory))))
+    (assemble-sections-to-object program path)
+    (let* ((bytes (read-object path))
+           (symbol-table (u32 bytes 8))
+           (strings (+ symbol-table (* 18 (u32 bytes 12))))
+           (entries (loop for i below (u32 bytes 12)
+                          collect (symbol-entry bytes symbol-table i strings))))
+      (unwind-protect
+           (progn
+             (fiveam:is (= 3 (u16 bytes 2)))
+             (fiveam:is (string= ".text" (section-name bytes 20)))
+             (fiveam:is (string= ".data" (section-name bytes 60)))
+             (fiveam:is (string= ".bss" (section-name bytes 100)))
+             (fiveam:is (= 64 (u32 bytes (+ 100 16))))
+             (fiveam:is (zerop (u32 bytes (+ 100 20))))
+             (fiveam:is (logtest #x80 (u32 bytes (+ 100 36))))
+             (fiveam:is (equal '(2 3 3 2) (mapcar #'fourth (list (first entries) (second entries)
+                                                                  (third entries) (fourth entries)))))
+             (fiveam:is (equal '(1 2 3 0) (mapcar #'third entries)))
+             (fiveam:is (= 1 (u16 bytes (+ 20 32))))
+             (fiveam:is (= 1 (u16 bytes (+ 60 32)))))
+        (ignore-errors (delete-file path))))))

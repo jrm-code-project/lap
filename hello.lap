@@ -1,0 +1,23 @@
+;;; The hello-world LAP program, with C-style string escapes.
+
+(:data :ascii :title "LAP Assembly\0")
+(:data :ascii :message "Hello from LAP, Boss! Pure Lisp-generated machine code.\0")
+
+(:label :main)
+  ;; 32-byte shadow space + 8 bytes of padding keeps the stack 16-byte aligned
+  (sub :rsp 40)
+
+  ;; MessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType)
+  (xor :ecx :ecx)
+  (lea :rdx (@ (+ :rip :message)))
+  (lea :r8  (@ (+ :rip :title)))
+  (xor :r9d :r9d)
+
+  (call (@ (+ :rip :__iat_messageboxa)))
+
+  ;; ExitProcess(0)
+  (xor :ecx :ecx)
+  (call (@ (+ :rip :__iat_exitprocess)))
+
+  (add :rsp 40)
+  (ret)
