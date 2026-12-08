@@ -137,4 +137,4 @@ Links COFF objects (from `assemble-to-object` or a C compiler) into a PE32+ exec
 
 ## License
 
-MIT — see `lap.asd`. Author: Joe Marshall.
+MIT — see [`LICENSE`](LICENSE). Copyright (c) 2026 Joe Marshall.
