@@ -12,7 +12,9 @@
                (:file "lap-disassembler-legacy" :depends-on ("lap-disassembler"))
                (:file "lap-disassembler-evex" :depends-on ("lap-disassembler"))
                (:file "lap-disassembler-extra" :depends-on ("lap-disassembler-evex"))
-               (:file "lap-assembler-table" :depends-on ("lap-disassembler-extra"
+               (:file "lap-assembler-core" :depends-on ("lap"))
+               (:file "lap-assembler-table" :depends-on ("lap-assembler-core"
+                                                         "lap-disassembler-extra"
                                                          "lap-disassembler-system"
                                                          "lap-disassembler-legacy"))
                (:file "lap-assembler" :depends-on ("lap-assembler-table"))

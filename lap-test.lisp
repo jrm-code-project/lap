@@ -14,6 +14,14 @@
 (defun dis (&rest list)
   (disassemble (apply #'bytes list)))
 
+(fiveam:test (repeated-encodings :suite lap-suite)
+  (multiple-value-bind (code labels records)
+      (assemble '((:label :here) (jmp :here) (call :external) (jmp :here) (call :external))
+                :relocatable t)
+    (declare (ignore labels))
+    (fiveam:is (equalp (bytes #xeb #xfe #xe8 0 0 0 0 #xeb #xf7 #xe8 0 0 0 0) code))
+    (fiveam:is (equal '((3 :external :rel32) (10 :external :rel32)) records))))
+
 (fiveam:test (nullary :suite lap-suite)
   (fiveam:is (equal '((ret)) (dis #xC3)))
   (fiveam:is (equal '((nop) (leave) (syscall)) (dis #x90 #xC9 #x0F #x05))))

@@ -38,9 +38,11 @@ The full language (registers, `(@ ...)` memory operands, directives) is specifie
 
 All exported symbols are in package `LAP` (see `package.lisp`).
 
-### Assembler — `lap-assembler.lisp`, `lap-assembler-table.lisp`
+### Assembler — `lap-assembler.lisp`, `lap-assembler-core.lisp`, `lap-assembler-table.lisp`
 
 A two-pass assembler: pass 1 iterates layout until label addresses stabilize (branches only grow, so it terminates); pass 2 emits bytes. Encoding templates are *derived from the disassembler's tables*, so the instruction set is defined in one place.
+
+Operand classification and template definitions live in `lap-assembler-core.lisp`, separate from the probes in `lap-assembler-table.lisp`. A cross-compiler can ship the assembler with precomputed templates without bringing the disassembler to its target.
 
 | Function | Purpose |
 | --- | --- |

@@ -29,6 +29,9 @@
 (defvar *assembler-pc* 0
   "Address of the item being encoded.")
 
+(defvar *layout-dependent* nil
+  "Set by LABEL-VALUE when an encoding depends on addresses in this layout round.")
+
 (defvar *pic-mode* t
   "When true, bare label memory references become RIP-relative and constructs that
 embed absolute label addresses are rejected.")
@@ -51,6 +54,7 @@ relocation is recorded in *FIXUP-RECORDS*.")
            (member fixup-kind (quote (:abs-disp :abs-imm))))))
 
 (defun label-value (label)
+  (setf *layout-dependent* t)
   (multiple-value-bind (address extern?) (gethash label *assembler-externs*)
     (when extern? (return-from label-value address)))
   (unless (gethash label *assembler-defined*)
@@ -647,7 +651,17 @@ relocation is recorded in *FIXUP-RECORDS*.")
        (loop for label being the hash-keys of a using (hash-value address)
              always (eql address (gethash label b)))))
 
-(defun assembler-pass (entries origin floors)
+(defun layout-instruction (item floor cache)
+  "Reuse position-independent encodings within one assembly. A label lookup
+by any candidate, including a rejected short branch, prevents caching."
+  (or (gethash item cache)
+      (let* ((*layout-dependent* nil)
+             (bytes (assemble-instruction item floor)))
+        (unless *layout-dependent*
+          (setf (gethash item cache) bytes))
+        bytes)))
+
+(defun assembler-pass (entries origin floors cache)
   "Encodes ENTRIES.  Returns (values label-table byte-vectors relocations), where each
 relocation is (offset label kind) relative to ORIGIN."
   (let ((table (make-hash-table :test #'eq))
@@ -662,9 +676,10 @@ relocation is (offset label kind) relative to ORIGIN."
                               nil)
                              (:global nil)
                              (:align (align-bytes entry))
+                             (:bytes (second entry))
                              (:data (data-bytes entry))
                              (:instruction
-                              (assemble-instruction (second entry) (aref floors i))))))
+                              (layout-instruction (second entry) (aref floors i) cache)))))
                (when bytes
                  (when (eq (first entry) :instruction)
                    (setf (aref floors i) (max (aref floors i) (length bytes))))
@@ -693,13 +708,25 @@ With RELOCATABLE, undefined labels are allowed and a third value lists the reloc
 (offset label kind) for a linker, KIND being :rel32, :addr32 or :addr64; the code holds the
 addends."
   (let* ((*pic-mode* enforce-pic)
+         (*layout-dependent* nil)
          (*assembler-relocatable* relocatable)
          (*fixup-records* (and relocatable (make-hash-table :test #'eq)))
          (*assembler-externs* (let ((table (make-hash-table :test #'eq)))
                                 (loop for (label . address) in externs
                                       do (setf (gethash label table) address))
                                 table))
-         (entries (mapcar #'normalize-item (mapcan #'expand-data-item (copy-list program))))
+         (entries (let ((result nil))
+                    (dolist (item program (nreverse result))
+                      (dolist (expanded (expand-data-item item))
+                        (let ((entry (normalize-item expanded)))
+                          ;; Literal byte blocks (including embedded objects) never
+                          ;; need layout or fixups. Keep only one copy across passes.
+                          (push (if (and (eq (first entry) :data) (eq (second entry) :byte)
+                                         (every (lambda (x) (typep x '(unsigned-byte 8))) (cddr entry)))
+                                    (list :bytes (coerce (cddr entry) '(vector (unsigned-byte 8))))
+                                    entry)
+                                result))))))
+         (cache (make-hash-table :test #'equal))
          (floors (make-array (length entries) :initial-element 0))
          (*assembler-defined* (make-hash-table :test #'eq))
          (*assembler-labels* (make-hash-table :test #'eq)))
@@ -711,7 +738,7 @@ addends."
           (assembly-failure "Label ~S is also an external symbol" (second entry)))
         (setf (gethash (second entry) *assembler-defined*) t)))
     (loop repeat 200
-          do (multiple-value-bind (table pieces relocations) (assembler-pass entries origin floors)
+          do (multiple-value-bind (table pieces relocations) (assembler-pass entries origin floors cache)
                (when (labels-equal? table *assembler-labels*)
                  (let ((result (make-array (reduce #'+ pieces :key #'length)
                                            :element-type '(unsigned-byte 8)))
