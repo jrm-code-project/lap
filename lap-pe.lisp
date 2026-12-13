@@ -60,7 +60,7 @@ Strings accept C-style escapes such as \\0."
 ;;; The executable writer
 
 (defun pe-subsystem-number (subsystem)
-  (ecase subsystem (:gui 2) (:console 3) (:efi-application 10)))
+  (ecase subsystem (:native 1) (:gui 2) (:console 3) (:efi-application 10)))
 
 (defstruct (pe-section (:constructor make-pe-section (name rva bytes characteristics)))
   (name "" :read-only t)
@@ -103,8 +103,9 @@ the code at +PE-TEXT-RVA+).  The headers occupy the first file-alignment-sized b
     (write-u32-le 0 stream)
     (write-u16-le 240 stream)
     ;; EFI images must stay loadable at any address, so RELOCS_STRIPPED is cleared; they have
-    ;; no relocation directory and rely on position-independent code.
-    (write-u16-le (if (eq subsystem :efi-application) #x0022 #x0023) stream)
+    ;; no relocation directory and rely on position-independent code.  Native images (drivers)
+    ;; are loaded anywhere too, with a base relocation directory of their own.
+    (write-u16-le (if (member subsystem '(:efi-application :native)) #x0022 #x0023) stream)
     ;; Optional header (PE32+)
     (write-u16-le #x20B stream)
     (write-u8 14 stream)
