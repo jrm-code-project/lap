@@ -140,3 +140,8 @@ Links COFF objects (from `assemble-to-object` or a C compiler) into a PE32+ exec
 ## License
 
 MIT — see [`LICENSE`](LICENSE). Copyright (c) 2026 Joe Marshall.
+
+## Contributions
+
+Contributions and bugfixes are always welcome.
+
