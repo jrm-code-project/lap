@@ -97,8 +97,9 @@
   (and (consp item) (keywordp (car item)) (member (car item) names)))
 
 (defun split-sections (program)
-  "Returns (values builders globals locals types sizes), BUILDERS in order of first use."
-  (let ((builders '())
+  "Return builders in first-use order, globals, locals, types, sizes and program constants."
+  (let ((*assembler-constants* (copy-hash-table *assembler-constants*))
+        (builders '())
         (current nil)
         (globals '()) (locals '()) (types '()) (sizes '()))
     (labels ((builder-for (name flags)
@@ -111,8 +112,13 @@
                             builder)))))
              (ensure-current ()
                (or current (setf current (builder-for ".text" '())))))
-      (dolist (item program)
-        (cond ((directive? item :section)
+      (dolist (item (expand-lap-macros program))
+        (cond ((alias-directive? item) nil)
+              ((def-directive? item)
+               (destructuring-bind (directive name form) (normalize-item item)
+                 (declare (ignore directive))
+                 (define-lap-constant name form)))
+              ((directive? item :section)
                (destructuring-bind (name &rest flags) (rest item)
                  (setf current (builder-for (section-name-string name) flags))))
               ((directive? item :global) (setf globals (append globals (rest item))))
@@ -133,7 +139,7 @@
               (t (push item (section-builder-items (ensure-current))))))
       (dolist (builder builders)
         (setf (section-builder-items builder) (nreverse (section-builder-items builder))))
-      (values builders globals locals types sizes))))
+      (values builders globals locals types sizes *assembler-constants*))))
 
 ;;; Relocation kinds
 
@@ -151,7 +157,8 @@
 
 (defun assemble-sections (program)
   "Assembles PROGRAM, which may use (:section ...) directives, into an OBJECT-IMAGE."
-  (multiple-value-bind (builders globals locals types sizes) (split-sections program)
+  (multiple-value-bind (builders globals locals types sizes *assembler-constants*)
+      (split-sections program)
     (when (null builders)
       (setf builders (list (make-section-builder ".text" '()))))
     (let ((assembled '())
@@ -161,7 +168,7 @@
       (loop for builder in builders
             for index from 1
             do (multiple-value-bind (code labels relocations)
-                   (assemble (section-builder-items builder) :relocatable t)
+                   (assemble-expanded (section-builder-items builder) :relocatable t)
                  (let ((characteristics (section-flag-bits (section-builder-name builder)
                                                            (section-builder-flags builder))))
                    (when (and (section-bss? characteristics) (some #'plusp code))

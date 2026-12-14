@@ -39,8 +39,39 @@
 (defun size-keyword? (object)
   (and (member object *size-keywords*) t))
 
+(defvar *assembler-constants* (make-hash-table :test #'eq)
+  "Global integer constants, dynamically copied for each assembly.")
+
+(defun constant-name? (name)
+  "True for symbols available as assembler constant names."
+  (and (symbolp name) (not (keywordp name))
+       (not (register? name)) (not (segment-register? name))))
+
+(defun constant-operator? (operator)
+  "Recognize only the Common Lisp operators allowed in integer expressions."
+  (and (member operator '(+ - * / floor ceiling round truncate mod rem
+                          1+ 1- ash logand logior logxor lognot)) t))
+
+(defun lisp-value-form? (form)
+  "Recognize an explicit host Lisp expression without evaluating its body."
+  (and (consp form)
+       (or (named? (first form) "LISP-VALUE") (eq (first form) :eval))))
+
+(defun symbol-value-form? (form)
+  "Recognize a host variable reference without reading its binding."
+  (and (consp form) (named? (first form) "SYMBOL-VALUE")))
+
+(defun constant-form? (form)
+  "Recognize integer expressions without performing their arithmetic."
+  (or (integerp form)
+      (lisp-value-form? form)
+      (symbol-value-form? form)
+      (and (constant-name? form) (nth-value 1 (gethash form *assembler-constants*)))
+      (and (consp form) (constant-operator? (first form))
+           (proper-list-p form) (every #'constant-form? (rest form)))))
+
 (defun operand-class (operand)
-  (cond ((integerp operand) :i)
+  (cond ((constant-form? operand) :i)
         ((atom operand)
          (cond ((size-keyword? operand) operand)
                ((register? operand) (list :r (register-width operand)))

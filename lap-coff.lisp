@@ -233,9 +233,10 @@ in PROGRAM are external."
   "Assembles PROGRAM into a relocatable COFF object at PATHNAME.  Labels named by
 (:global label) items are external; labels the program does not define become undefined
 external symbols that a linker resolves.  Returns the pathname and the label alist."
-  (multiple-value-bind (code labels relocations) (assemble program :relocatable t)
-    (emit-coff-object pathname :code-bytes code
-                               :code-align code-align
-                               :symbols (program-coff-symbols (copy-list program) labels)
-                               :relocations relocations)
-    (values pathname labels)))
+  (let ((program (expand-lap-macros program)))
+    (multiple-value-bind (code labels relocations) (assemble-expanded program :relocatable t)
+      (emit-coff-object pathname :code-bytes code
+                                 :code-align code-align
+                                 :symbols (program-coff-symbols program labels)
+                                 :relocations relocations)
+      (values pathname labels))))

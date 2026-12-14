@@ -55,6 +55,38 @@ Operand classification and template definitions live in `lap-assembler-core.lisp
 
 Condition: `assembly-error`. Data directives include `(:data :byte|:dword|... )`, `(:data :ascii label "text")`, `:asciz`, `:zero`, `:align`, and label differences `(:diff :b :a)` / `(:rel :x)`.
 
+#### Macros, integer expressions, and aliases
+
+Define reusable macros, constants, and aliases in Common Lisp, outside the quoted LAP program. Use `def` and `alias` inside the program for names local to that assembly.
+
+```lisp
+(lap:deflapconstant element-size (ash 1 2))
+(lap:deflapalias :result :eax)
+(lap:deflapmacro load-element (dest base index)
+  `(mov ,dest (@ (+ ,base (* ,index element-size) header-size))))
+
+(lap:assemble '((def header-size (* 2 element-size))
+                (alias :array :rdi)
+                (load-element :result :array :rcx)
+                (ret)))
+;; Equivalent to ((mov :eax (@ (+ :rdi (* :rcx 4) 8))) (ret))
+```
+
+- **Macros** receive unevaluated arguments and return one item, a list of items, `(:splice ...)`, `(:progn ...)`, or `nil` for no output. LAP recursively expands macro calls before resolving aliases.
+- **Constants** use non-keyword names. `def`, `:def`, `equ`, and `:equ` are equivalent. Integer expressions work in immediates, displacements, index scales, numeric `:data` values, and `:zero` counts. For example, `(:data :word (1- (ash 1 16)))` emits `#xFF #xFF`.
+- **Aliases** use symbols or keywords. `alias` and `:alias` can name a register, another alias, or an entire operand such as `(alias slot (@ (+ :rsp 8)))`. Local definitions apply across sections and do not change the global definitions.
+
+Use `(lap:expand-lap-macros program)` to inspect the expanded items after alias substitution but before constant folding. See the [grammar](lap-grammar.md#8-assembler) for evaluation order and scope.
+
+Use `(symbol-value name)` to read a host Lisp integer without evaluating a Lisp expression. Supply the symbol directly, without an extra quote:
+
+```lisp
+(defparameter *header-bytes* 16)
+(lap:assemble '((mov :eax (@ (+ :rcx (symbol-value *header-bytes*))))))
+```
+
+**Only assemble trusted source.** `(lisp-value form)` runs host Common Lisp code with `cl:eval` wherever a constant expression is allowed. For example, `(def page-size (lisp-value (expt 2 12)))` defines `page-size` as `4096`. The result must be an integer.
+
 ### Disassembler — `lap-disassembler*.lisp`
 
 Decodes legacy, system, VEX and EVEX (AVX-512) instructions back into LAP S-expressions.

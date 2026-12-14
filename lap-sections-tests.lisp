@@ -4,6 +4,25 @@
 
 (fiveam:in-suite lap-suite)
 
+(deflapmacro constant-sections (value)
+  `(:progn (def amount ,value)
+           (:section :data) (:data :byte (1+ amount))
+           (:section :text) (mov :eax amount)))
+
+(fiveam:test (section-macro-constants :suite lap-suite)
+  (let ((image (assemble-sections '((constant-sections 7)))))
+    (fiveam:is (equalp '(#(8) #(#xB8 7 0 0 0))
+                       (mapcar #'section-image-bytes (object-image-sections image)))))
+  (fiveam:is (not (constant-form? 'amount))))
+
+(deflapmacro alias-section ()
+  '(:splice (:alias :result :eax) (:section :data) (:data :byte 7)))
+
+(fiveam:test (section-macro-aliases :suite lap-suite)
+  (let ((image (assemble-sections '((alias-section) (:section :text) (mov :result 7)))))
+    (fiveam:is (equalp '(#(7) #(#xB8 7 0 0 0))
+                       (mapcar #'section-image-bytes (object-image-sections image))))))
+
 (fiveam:test (data-directives :suite lap-suite)
   (fiveam:is (equalp #(0 0 0) (assemble '((:data :zero 3)))))
   (fiveam:is (equalp #(5 0 0 0 0 0 0 0 0) (assemble '((:data :dword (:diff :b :a)) :a (:data :zero 5) :b))))

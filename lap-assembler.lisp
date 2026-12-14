@@ -20,6 +20,138 @@
 (defun assembly-failure (control &rest arguments)
   (error 'assembly-error :message (apply #'format nil control arguments)))
 
+;;; Integer expressions and program-local definitions
+
+(defun eval-constant (form)
+  "Evaluate an integer expression. LISP-VALUE executes trusted host Lisp code."
+  (cond ((integerp form) form)
+        ((symbol-value-form? form)
+         (unless (and (consp (rest form)) (null (cddr form)) (symbolp (second form)))
+           (assembly-failure "Expected a single symbol in SYMBOL-VALUE: ~S" form))
+         (let ((name (second form)))
+           (unless (boundp name)
+             (assembly-failure "Host Lisp symbol ~S is unbound" name))
+           (let ((value (cl:symbol-value name)))
+             (unless (integerp value)
+               (assembly-failure "Host Lisp symbol ~S has non-integer value ~S" name value))
+             value)))
+        ((lisp-value-form? form)
+         (unless (and (consp (rest form)) (null (cddr form)))
+           (assembly-failure "Malformed LISP-VALUE form: ~S" form))
+         (let ((result (cl:eval (second form))))
+           (unless (integerp result)
+             (assembly-failure "LISP-VALUE expression ~S did not return an integer: ~S"
+                               (second form) result))
+           result))
+        ((constant-name? form)
+         (or (gethash form *assembler-constants*)
+             (assembly-failure "Undefined constant ~S" form)))
+        ((and (consp form) (constant-operator? (first form)) (proper-list-p form))
+         (let* ((arguments (mapcar #'eval-constant (rest form)))
+                (value (handler-case (apply (first form) arguments)
+                         (error (condition)
+                           (assembly-failure "Bad constant expression ~S: ~A" form condition)))))
+           (unless (integerp value)
+             (assembly-failure "Non-integer constant expression ~S" form))
+           value))
+        (t (assembly-failure "Unsupported constant expression ~S" form))))
+
+(defun define-lap-constant (name form)
+  "Bind NAME to the integer value of FORM in the current constant environment."
+  (unless (constant-name? name)
+    (assembly-failure "Bad constant name ~S" name))
+  (setf (gethash name *assembler-constants*) (eval-constant form)))
+
+(defmacro deflapconstant (name value-form)
+  "Define a global LAP constant using a literal assembler expression."
+  `(define-lap-constant ',name ',value-form))
+
+(defun def-directive? (item)
+  "Recognize DEF and EQU independently of the source package."
+  (and (consp item) (or (named? (first item) "DEF") (named? (first item) "EQU"))))
+
+;;; Symbol and operand aliases
+
+(defvar *assembler-aliases* (make-hash-table :test #'eq)
+  "Global alias targets, dynamically copied during program expansion.")
+
+(defmacro deflapalias (name target-form)
+  "Define a global LAP alias for a literal register, symbol or operand form."
+  (check-type name symbol)
+  `(setf (gethash ',name *assembler-aliases*) ',target-form))
+
+(defun alias-directive? (item)
+  "Recognize ALIAS independently of the source package."
+  (and (consp item) (named? (first item) "ALIAS")))
+
+(defun substitute-aliases (form &optional (alias-table *assembler-aliases*))
+  "Resolve aliases throughout FORM without modifying it. Reject circular targets."
+  (let walk ((term form) (path nil))
+    (cond ((or (lisp-value-form? term) (symbol-value-form? term)) term)
+          ((consp term) (mapcar (rcurry #'walk path) term))
+          ((symbolp term)
+           (multiple-value-bind (target found?) (gethash term alias-table)
+             (cond ((not found?) term)
+                   ((member term path) (assembly-failure "Circular alias involving ~S" term))
+                   (t (walk target (cons term path))))))
+          (t term))))
+
+;;; User assembly macros
+
+(defvar *lap-macros* (make-hash-table :test #'eq)
+  "Maps macro names to expanders accepting a LAP item and an environment.")
+
+(defmacro deflapmacro (name lambda-list &body body)
+  "Define a LAP macro returning an item, a sequence of items, or NIL."
+  (with-gensyms (item env)
+    `(progn
+       (setf (gethash ',name *lap-macros*)
+             (lambda (,item ,env)
+               (declare (ignore ,env))
+               (destructuring-bind ,lambda-list (rest ,item)
+                 ,@body)))
+       ',name)))
+
+(defun lap-macro? (symbol)
+  "Return true if SYMBOL names a registered LAP macro."
+  (nth-value 1 (gethash symbol *lap-macros*)))
+
+(defun lap-macroexpand-1 (item &optional env)
+  "Return the one-step expansion of ITEM and whether expansion occurred."
+  (let ((expander (and (consp item) (gethash (first item) *lap-macros*))))
+    (if expander
+        (values (funcall expander item env) t)
+        (values item nil))))
+
+(defun lap-macroexpand-item (item &optional env)
+  "Return a fresh list of the fully expanded items produced by ITEM."
+  (multiple-value-bind (expansion expanded?) (lap-macroexpand-1 item env)
+    (cond ((and (consp expansion) (member (first expansion) '(:splice :progn)))
+           (mapcan (rcurry #'lap-macroexpand-item env) (rest expansion)))
+          ((not expanded?) (list item))
+          ((null expansion) nil)
+          ((and (consp expansion) (consp (first expansion)))
+           (mapcan (rcurry #'lap-macroexpand-item env) expansion))
+          (t (lap-macroexpand-item expansion env)))))
+
+(defun expand-lap-macros (program &optional env)
+  "Expand macros, then resolve program-wide aliases before splitting sections."
+  (let* ((*assembler-aliases* (copy-hash-table *assembler-aliases*))
+         (items (mapcan (rcurry #'lap-macroexpand-item env) program)))
+    (dolist (item items)
+      (when (alias-directive? item)
+        (let ((entry (normalize-item item)))
+          (setf (gethash (second entry) *assembler-aliases*) (third entry)))))
+    (if (zerop (hash-table-count *assembler-aliases*))
+        items
+        (mapcar (lambda (item)
+                  (cond ((alias-directive? item) item)
+                        ((def-directive? item)
+                         (let ((entry (normalize-item item)))
+                           (list :def (second entry) (substitute-aliases (third entry)))))
+                        (t (substitute-aliases item))))
+                items))))
+
 (defvar *assembler-labels* (make-hash-table :test #'eq)
   "Label addresses computed by the previous layout round.")
 
@@ -88,7 +220,7 @@ relocation is recorded in *FIXUP-RECORDS*.")
     (labels ((fail ()
                (assembly-failure "Bad memory operand ~S" memory))
              (walk (term sign)
-               (cond ((integerp term) (incf displacement (* sign term)))
+               (cond ((constant-form? term) (incf displacement (* sign (eval-constant term))))
                      ((and term (symbolp term) (register? term))
                       (when (minusp sign) (fail))
                       (push (cons term 1) terms))
@@ -105,9 +237,9 @@ relocation is recorded in *FIXUP-RECORDS*.")
                      ((and (consp term) (eq (car term) '*))
                       (let* ((a (second term))
                              (b (third term))
-                             (register (if (integerp a) b a))
-                             (scale (if (integerp a) a b)))
-                        (unless (and register (symbolp register) (register? register)
+                             (register (if (register? a) a b))
+                             (scale (eval-constant (if (register? a) b a))))
+                        (unless (and (= (length term) 3) (register? register)
                                      (member scale '(1 2 4 8))
                                      (plusp sign))
                           (fail))
@@ -518,6 +650,7 @@ relocation is recorded in *FIXUP-RECORDS*.")
 
 (defun parse-operand (operand)
   (cond ((memory-form? operand) (parse-memory operand))
+        ((constant-form? operand) (eval-constant operand))
         (t operand)))
 
 (defun resolve-opcode (name)
@@ -569,10 +702,11 @@ relocation is recorded in *FIXUP-RECORDS*.")
 (defun data-bytes (item)
   (destructuring-bind (size &rest values) (cdr item)
     (when (eq size :zero)
-      (unless (and (= (length values) 1) (integerp (first values)) (>= (first values) 0))
-        (assembly-failure "Bad data directive ~S" item))
-      (return-from data-bytes
-        (make-array (first values) :element-type '(unsigned-byte 8) :initial-element 0)))
+      (let ((count (and (= (length values) 1) (eval-constant (first values)))))
+        (unless (and count (>= count 0))
+          (assembly-failure "Bad data directive ~S" item))
+        (return-from data-bytes
+          (make-array count :element-type '(unsigned-byte 8) :initial-element 0))))
     (let ((width (ecase size (:byte 1) (:word 2) (:dword 4) (:qword 8)))
           (bytes '())
           (records '()))
@@ -618,7 +752,7 @@ relocation is recorded in *FIXUP-RECORDS*.")
                                (emit-relocation label (if (= width 8) :addr64 :addr32))
                                t)))))
                 (t
-                 (emit-number (cond ((integerp value) value)
+                 (emit-number (cond ((constant-form? value) (eval-constant value))
                                     ((and (keywordp value) value) (label-value value))
                                     ((label-immediate? value) (label-value (second value)))
                                     (t (assembly-failure "Bad data value ~S" value))))))))
@@ -636,6 +770,14 @@ relocation is recorded in *FIXUP-RECORDS*.")
 
 (defun normalize-item (item)
   (cond ((and item (keywordp item)) (list :label item))
+        ((alias-directive? item)
+         (unless (and (proper-list-p item) (= (length item) 3) (symbolp (second item)))
+           (assembly-failure "Bad alias definition ~S" item))
+         (cons :alias (rest item)))
+        ((def-directive? item)
+         (unless (and (proper-list-p item) (= (length item) 3) (constant-name? (second item)))
+           (assembly-failure "Bad constant definition ~S" item))
+         (cons :def (rest item)))
         ((and (consp item) (member (car item) '(:label :global)))
          (unless (and (consp (cdr item)) (keywordp (second item)))
            (assembly-failure "Bad directive ~S" item))
@@ -674,7 +816,7 @@ relocation is (offset label kind) relative to ORIGIN."
                     (bytes (ecase (first entry)
                              (:label (setf (gethash (second entry) table) pc)
                               nil)
-                             (:global nil)
+                             ((:global :def :alias) nil)
                              (:align (align-bytes entry))
                              (:bytes (second entry))
                              (:data (data-bytes entry))
@@ -707,7 +849,13 @@ EXTERNS is an alist of (label . address) for labels defined outside the program.
 With RELOCATABLE, undefined labels are allowed and a third value lists the relocations
 (offset label kind) for a linker, KIND being :rel32, :addr32 or :addr64; the code holds the
 addends."
-  (let* ((*pic-mode* enforce-pic)
+  (assemble-expanded (expand-lap-macros program) :origin origin :enforce-pic enforce-pic
+                     :externs externs :relocatable relocatable))
+
+(defun assemble-expanded (program &key (origin 0) (enforce-pic *pic-mode*) externs relocatable)
+  "Lay out and emit an already macro-expanded program."
+  (let* ((*assembler-constants* (copy-hash-table *assembler-constants*))
+         (*pic-mode* enforce-pic)
          (*layout-dependent* nil)
          (*assembler-relocatable* relocatable)
          (*fixup-records* (and relocatable (make-hash-table :test #'eq)))
@@ -731,6 +879,8 @@ addends."
          (*assembler-defined* (make-hash-table :test #'eq))
          (*assembler-labels* (make-hash-table :test #'eq)))
     (dolist (entry entries)
+      (when (eq (first entry) :def)
+        (define-lap-constant (second entry) (third entry)))
       (when (eq (first entry) :label)
         (when (gethash (second entry) *assembler-defined*)
           (assembly-failure "Label ~S defined twice" (second entry)))
@@ -746,7 +896,7 @@ addends."
                    (dolist (piece pieces)
                      (replace result piece :start1 position)
                      (incf position (length piece)))
-                   (return-from assemble
+                   (return-from assemble-expanded
                      (values result
                              (sort (loop for label being the hash-keys of table
                                            using (hash-value address)

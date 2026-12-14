@@ -159,15 +159,15 @@ the code at +PE-TEXT-RVA+).  The headers occupy the first file-alignment-sized b
   "Assembles PROGRAM, links it against IMPORTS (see BUILD-IMPORT-SECTION) and writes a PE32+
 executable to PATHNAME whose entry point is the label ENTRY.  Returns the pathname and the
 alist of (label . rva) for the program's labels."
-  (let ((program (copy-list program)))
+  (let ((program (expand-lap-macros program)))
     (multiple-value-bind (trial-bytes)
         (multiple-value-bind (idata symbols) (build-import-section imports +pe-text-rva+)
           (declare (ignore idata))
-          (assemble program :origin +pe-text-rva+ :externs symbols))
+          (assemble-expanded program :origin +pe-text-rva+ :externs symbols))
       (let ((idata-rva (+ +pe-text-rva+ (round-up (length trial-bytes) +pe-section-alignment+))))
         (multiple-value-bind (idata symbols directories) (build-import-section imports idata-rva)
-          (multiple-value-bind (text labels) (assemble program :origin +pe-text-rva+
-                                                               :externs symbols)
+          (multiple-value-bind (text labels)
+              (assemble-expanded program :origin +pe-text-rva+ :externs symbols)
             (unless (= (length text) (length trial-bytes))
               (assembly-failure "Code size changed while linking"))
             (let ((entry-rva (cdr (assoc entry labels))))

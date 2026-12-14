@@ -14,13 +14,28 @@ digit             = "0" | "1" | ... | "9" ;
 hex_digit         = digit | "a" | ... | "f" | "A" | ... | "F" ;
 integer           = [ "+" | "-" ] , digit , { digit } ;
 hex_integer       = "#x" , hex_digit , { hex_digit } ;
-immediate_value   = integer | hex_integer ;
+integer_literal   = integer | hex_integer ;
 
 symbol_char       = "A"..."Z" | "a"..."z" | "0"..."9" | "-" | "_" | "?" | "!" | "$" ;
 label_symbol      = ":" , symbol_char , { symbol_char } ;
 
-scale_factor      = "1" | "2" | "4" | "8" ;
+constant_name     = symbol_char , { symbol_char } ;  (* non-keyword symbol *)
+constant_form     = integer_literal | constant_name | lisp_value | symbol_value
+                  | "(" , constant_operator , { constant_form } , ")" ;
+symbol_value      = "(" , ( "SYMBOL-VALUE" | ":SYMBOL-VALUE" ) , host_symbol , ")" ;
+host_symbol       = ? any Common Lisp symbol, including *name* and +name+ ? ;
+lisp_value        = "(" , ( "LISP-VALUE" | ":LISP-VALUE" | ":EVAL" ) , form , ")" ;
+constant_operator = "+" | "-" | "*" | "/" | "FLOOR" | "CEILING" | "ROUND"
+                  | "TRUNCATE" | "MOD" | "REM" | "1+" | "1-" | "ASH"
+                  | "LOGAND" | "LOGIOR" | "LOGXOR" | "LOGNOT" ;
+scale_factor      = constant_form ;  (* must evaluate to 1, 2, 4 or 8 *)
 ```
+
+Constant expressions use the Common Lisp arity and primary result of each listed operator. Every intermediate result must be an integer: `(/ 8 2)` is valid, but `(/ 7 2)` is not. Use `(floor 7 2)` for a quotient of `3`. Registers, segment registers, and labels are not constants.
+
+`(symbol-value name)` reads the current dynamic or global binding of a single unquoted host symbol via `cl:symbol-value`. It does not evaluate the argument, substitute LAP aliases, or look up LAP constants or lexical variables. For example, `(+ (symbol-value *base-offset*) 16)` adds 16 to the host variable's value. Malformed references, unbound symbols, and non-integer values signal `assembly-error`.
+
+**Trusted source only:** `(lisp-value form)` runs arbitrary host code via `cl:eval` in the current dynamic environment and a null lexical environment. LAP does not substitute aliases inside `form`. The wrapper requires exactly one form whose primary result is an integer; otherwise LAP signals `assembly-error`. For example, `(+ 1 (lisp-value (expt 2 8)))` evaluates to `257`. Layout can revisit expressions, so use a `def` to share a computed value across layout passes.
 
 ---
 
@@ -59,18 +74,14 @@ memory_operand = "(" , "@" , [ segment_register ] , address_expression , ")" ;
 
 segment_register = ":ES" | ":CS" | ":SS" | ":DS" | ":FS" | ":GS" ;  (* e.g. (@ :FS (+ 0 40)) *)
 
-address_expression =
-      register                                        (* e.g. (@ :RSP) => [RSP] *)
-    | label_symbol                                    (* e.g. (@ :MY_TABLE) => [MY_TABLE] *)
-    | add_expression
-    | sub_expression ;
+address_expression = address_term ;
 
 add_expression = "(" , "+" , address_term , address_term , { address_term } , ")" ;
 sub_expression = "(" , "-" , address_term , address_term , { address_term } , ")" ;
 
 address_term =
       register
-    | immediate_value
+    | constant_form
     | label_symbol
     | scaled_index
     | add_expression
@@ -95,6 +106,7 @@ $$\text{Effective Address} = \text{Base} + (\text{Index} \times \text{Scale}) + 
 - `(@ (+ :RSP 8))` -> `[RSP + 8]`
 - `(@ (- :RSP 16))` -> `[RSP - 16]`
 - `(@ (+ :RBP (* :RAX 8) 32))` -> `[RBP + RAX*8 + 32]`
+- `(@ (+ :RBX (* :RCX (ASH 1 2)) (- (* 1024 1024) 1)))` -> `[RBX + RCX*4 + 1048575]`
 - `(@ (+ :RIP :LABEL))` -> `[RIP + LABEL]` (RIP-relative)
 
 ---
@@ -104,7 +116,7 @@ $$\text{Effective Address} = \text{Base} + (\text{Index} \times \text{Scale}) + 
 ```ebnf
 size_specifier = ":BYTE" | ":WORD" | ":DWORD" | ":QWORD" ;
 
-immediate = immediate_value | "(" , ":OFFSET" , label_symbol , ")" ;
+immediate = constant_form | "(" , ":OFFSET" , label_symbol , ")" ;
 
 operand = register | memory_operand | immediate | label_symbol ;
 ```
@@ -114,7 +126,11 @@ operand = register | memory_operand | immediate | label_symbol ;
 ## 5. Instruction Forms & Directives
 
 ```ebnf
-program_item = instruction | label_definition | directive ;
+program_item = instruction | label_definition | directive | macro_call ;
+
+macro_call = "(" , macro_name , { form } , ")" ;
+macro_name = symbol ;  (* registered by DEFLAPMACRO *)
+form = atom | "(" , { form } , ")" ;  (* Common Lisp S-expression *)
 
 label_definition =
       label_symbol
@@ -123,7 +139,16 @@ label_definition =
 directive =
       "(" , ":ALIGN" , integer , ")"
     | "(" , ":GLOBAL" , label_symbol , ")"
-    | "(" , ":DATA" , size_specifier , { immediate_value } , ")" ;
+    | "(" , ":DATA" , size_specifier , { data_value } , ")"
+    | "(" , ":DATA" , ":ZERO" , constant_form , ")"
+    | constant_definition
+    | alias_definition ;
+
+data_value = immediate | label_symbol | string ;  (* strings only for :BYTE *)
+constant_definition = "(" , ( "DEF" | ":DEF" | "EQU" | ":EQU" ) ,
+                      constant_name , constant_form , ")" ;
+alias_definition = "(" , ( "ALIAS" | ":ALIAS" ) , symbol , form , ")" ;
+symbol = constant_name | label_symbol ;  (* includes keywords *)
 
 instruction =
       nullary_instruction
@@ -329,11 +354,31 @@ Given machine code for a Cheney continuation dispatch, a conforming disassembler
 
 `(assemble program &key origin)` takes a list of program items as defined above and returns the code as an `(unsigned-byte 8)` vector plus an alist of `(label . address)`. `(assemble-to-file program pathname &key origin if-exists)` writes the same bytes to a file and returns the pathname and the alist. Errors signal `assembly-error`.
 
+### Source expansion and scope
+
+`deflapmacro`, `deflapalias`, and `deflapconstant` are Common Lisp definition forms, not LAP directives. Names are looked up by symbol identity (`eq`): use the same package for a non-keyword name and its references. Program-local aliases and constants can shadow global definitions, apply across sections, and emit no bytes. They do not persist after assembly.
+
+1. **Expand macros.** `(deflapmacro name lambda-list body...)` registers a Lisp expander that receives the unevaluated arguments of a program item. It may return one item, `nil` (no items), a list whose first element is itself a list, or `(:splice item...)` / `(:progn item...)`. LAP recursively expands the resulting items in order. Use an explicit wrapper when the first item is a bare label. Expansion precedes section splitting, so a macro can emit section directives and definitions.
+2. **Substitute aliases.** `(deflapalias name target)` stores a literal target. LAP collects all local `alias` and `:alias` definitions from the expanded program before substitution, so forward references work. An alias can replace a symbol or keyword with another symbol, an integer, or a whole form. Substitution follows chains and descends into nested operands. For example, `(alias slot (@ (+ :arg0 8)))` and `(alias :arg0 :rdi)` turn `(mov :eax slot)` into `(mov :eax (@ (+ :rdi 8)))`. A circular reference encountered during substitution signals `assembly-error`. Operand and address rules apply to the substituted forms.
+3. **Evaluate constants.** `(deflapconstant name expression)` evaluates a global constant when the Lisp definition runs. Local `def` and `equ` definitions are evaluated in source order, so a definition may use earlier constants. The resulting bindings are available throughout the program before layout. For example, `(def mask (1- (ash 1 16)))` makes `(and :eax mask)` equivalent to `(and :eax #xFFFF)`. Numeric data fields retain their width limits, and `:zero` requires a nonnegative count.
+
+| Lisp helper | Result |
+| --- | --- |
+| `(lap-macro? symbol)` | Whether the symbol names a registered LAP macro. |
+| `(lap-macroexpand-1 item &optional env)` | One expansion and a second value indicating whether a macro ran. |
+| `(lap-macroexpand-item item &optional env)` | A flat list of recursively expanded items. |
+| `(expand-lap-macros program &optional env)` | The expanded program with aliases substituted, before constant evaluation. |
+| `(substitute-aliases form &optional alias-table)` | A form with aliases resolved using the supplied table or the active aliases. |
+| `(constant-form? form)` | Whether the operators and names are recognized, without performing the arithmetic. |
+| `(eval-constant form)` | The integer result, or `assembly-error` for an undefined name, unsupported form, or invalid arithmetic. |
+
+### Layout and encoding
+
 - Two passes: pass 1 lays the program out, iterating until label addresses are stable (branch sizes only grow, so it terminates); pass 2 emits the bytes.
 - Encodings are derived from the disassembler, so every instruction the disassembler emits assembles back to an instruction that disassembles identically. The shortest matching encoding is chosen (`jmp`/`jcc` use rel8 when in range, else rel32).
 - Operands without a size keyword that match several operand sizes (for example `(mov (@ :rax) 1)`) are an error; write `(mov :dword (@ :rax) 1)`.
 - Labels: bare `:label` or `(:label :x)` define; `:x` as a branch operand is relative; `(:offset :x)` is an absolute immediate; `(@ :x)` is an absolute displacement; `(@ (+ :rip :x))` is RIP-relative to the label, while `(@ (+ :rip 16))` is a raw displacement.
-- Directives: `(:data :byte|:word|:dword|:qword value...)` (values are integers, labels, `(:offset :x)`, or strings for `:byte`), `(:align n [fill])` (fill defaults to `#x90`), `(:global :x)` (no output).
+- Directives: `(:data :byte|:word|:dword|:qword value...)` (values include integer expressions, labels, `(:offset :x)`, or strings for `:byte`), `(:data :zero count)`, `(:align n [fill])` (fill defaults to `#x90`), `(:global :x)` (no output).
 - Wrappers `lock rep repe repne bnd addr32` and segment-qualified memory operands add the corresponding prefix bytes; EVEX decorations select mask, zeroing, broadcast, rounding and SAE.
 - Limits: redundant-prefix encodings that the disassembler does not decode cannot be produced, and mnemonic aliases (`jz`, `jnz`, ...) are not accepted; use the names the disassembler emits.
 
