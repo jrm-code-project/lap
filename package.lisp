@@ -1,5 +1,7 @@
 ;;; -*- mode: lisp; -*-
 
+(in-package "COMMON-LISP-USER")
+
 (defpackage "LAP"
   (:shadow "DISASSEMBLE")
   (:shadowing-import-from "FUNCTION" "COMPOSE" "INVERSE")

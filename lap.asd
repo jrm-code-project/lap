@@ -1,5 +1,7 @@
 ;;; -*- mode: lisp; -*-
 
+(in-package "ASDF-USER")
+
 (defsystem "lap"
   :description "Lisp Assembly Program"
   :author "Joe Marshall <eval.apply@gmail.com>"
