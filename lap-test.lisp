@@ -511,6 +511,11 @@
                     (asm '(vaddps :zmm1 :zmm2 (@ (+ :rax 64)))))))
 
 (fiveam:test (assembler-layout :suite lap-suite)
+  ;; Widening the second jump pushes the first one past rel8 on the next pass.
+  (fiveam:is (equal '(#xe9 130 0 0 0 #xe9 128 0 0 0)
+                    (subseq (asm '(jmp :near) '(jmp :far) '(:data :zero 125)
+                                 :near '(:data :zero 3) :far)
+                            0 10)))
   (fiveam:is (equal '(#xEB 1 #x90) (asm '(jmp :a) '(nop) :a)))
   (fiveam:is (equal '(#xEB #xFE) (asm :b '(jmp :b))))
   (fiveam:is (equal '(#xE9)

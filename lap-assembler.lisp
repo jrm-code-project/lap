@@ -661,6 +661,8 @@ relocation is recorded in *FIXUP-RECORDS*.")
       (assembly-failure "Bad instruction name ~S" name)))
 
 (defun assemble-instruction (item floor)
+  "Select the shortest encoding. For a single shape with just a relative
+operand, also return the trailing displacement width and target label."
   (let ((prefixes '())
         (current item))
     (loop while (and (consp current) (wrapper-prefix-byte (car current)))
@@ -677,6 +679,7 @@ relocation is recorded in *FIXUP-RECORDS*.")
                (parsed (remove-if #'size-keyword? (mapcar #'parse-operand operands)))
                (candidates (lookup-candidates key))
                (best nil)
+               (best-roles nil)
                (keys '())
                (errors '()))
           (dolist (entry candidates)
@@ -687,7 +690,7 @@ relocation is recorded in *FIXUP-RECORDS*.")
                       (when (and bytes (>= (length bytes) floor))
                         (pushnew (car entry) keys :test #'equal)
                         (when (or (null best) (< (length bytes) (length best)))
-                          (setf best bytes))))
+                          (setf best bytes best-roles (template-roles template)))))
                   (assembly-error (condition) (push condition errors))))))
           (cond ((null best)
                  (if errors
@@ -695,7 +698,10 @@ relocation is recorded in *FIXUP-RECORDS*.")
                      (assembly-failure "No encoding for ~S" item)))
                 ((cdr keys)
                  (assembly-failure "Ambiguous operand size in ~S; add a size keyword" item))
-                (t best)))))))
+                (t (values best (and (null (rest candidates)) (null (rest best-roles))
+                                     (eq (first (first best-roles)) :rel)
+                                     (second (first best-roles)))
+                           (first parsed)))))))))
 
 ;;; Data and directives
 
@@ -793,15 +799,35 @@ relocation is recorded in *FIXUP-RECORDS*.")
        (loop for label being the hash-keys of a using (hash-value address)
              always (eql address (gethash label b)))))
 
-(defun layout-instruction (item floor cache)
-  "Reuse position-independent encodings within one assembly. A label lookup
-by any candidate, including a rejected short branch, prevents caching."
-  (or (gethash item cache)
-      (let* ((*layout-dependent* nil)
-             (bytes (assemble-instruction item floor)))
-        (unless *layout-dependent*
-          (setf (gethash item cache) bytes))
-        bytes)))
+(defun layout-instruction (entry floor cache)
+  "Specialize the private normalized ENTRY after its first encoding. Only
+position-independent bytes can be shared between instruction sites."
+  (let* ((item (second entry))
+         (cached (gethash item cache))
+         (*layout-dependent* nil))
+    (multiple-value-bind (bytes width label)
+        (or cached (assemble-instruction item floor))
+      (cond ((not *layout-dependent*)
+             (unless cached (setf (gethash item cache) bytes))
+             (setf (first entry) :bytes (second entry) bytes))
+            (width
+             (setf (first entry) :branch
+                   (cdr entry) (list item bytes width label))))
+      bytes)))
+
+(defun layout-branch (entry cache)
+  "Patch a site's private branch bytes. Layout never shrinks an instruction,
+so only an out-of-range displacement requires template selection again."
+  (destructuring-bind (kind item bytes width label) entry
+    (declare (ignore kind item))
+    (let* ((size (length bytes))
+           (delta (- (label-value label) (+ *assembler-pc* size))))
+      (if (signed-fits? delta width)
+          (progn
+            (dotimes (i width)
+              (setf (aref bytes (+ (- size width) i)) (ldb (byte 8 (* i 8)) delta)))
+            bytes)
+          (layout-instruction entry size cache)))))
 
 (defun assembler-pass (entries origin floors cache)
   "Encodes ENTRIES.  Returns (values label-table byte-vectors relocations), where each
@@ -819,9 +845,10 @@ relocation is (offset label kind) relative to ORIGIN."
                              ((:global :def :alias) nil)
                              (:align (align-bytes entry))
                              (:bytes (second entry))
+                             (:branch (layout-branch entry cache))
                              (:data (data-bytes entry))
                              (:instruction
-                              (layout-instruction (second entry) (aref floors i) cache)))))
+                              (layout-instruction entry (aref floors i) cache)))))
                (when bytes
                  (when (eq (first entry) :instruction)
                    (setf (aref floors i) (max (aref floors i) (length bytes))))
