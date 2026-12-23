@@ -94,6 +94,7 @@ Decodes legacy, system, VEX and EVEX (AVX-512) instructions back into LAP S-expr
 | Function | Purpose |
 | --- | --- |
 | `(disassemble bytes &optional offset end)` | Returns a list of LAP items. Branch targets become `:L-<hex>` labels; undecodable bytes become `(:data :byte n)`. |
+| `(map-instructions function bytes &optional offset end)` | Calls *function* on each instruction, its start, its end and its branch target (or `nil`), for callers that need addresses. |
 
 ```lisp
 (lap:disassemble (coerce '(#x48 #x83 #xEC #x20 #xC3) '(vector (unsigned-byte 8))))

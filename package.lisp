@@ -32,6 +32,7 @@
            "LAP-MACROEXPAND-1"
            "LAP-MACROEXPAND-ITEM"
            "LINK-OBJECTS"
+           "MAP-INSTRUCTIONS"
            "PEEPHOLE"
            "PROGRAM-COFF-SYMBOLS"
            "READ-COFF-OBJECT"

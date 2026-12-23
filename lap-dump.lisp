@@ -96,25 +96,19 @@
 (defun dump-disassembly (stream bytes start end address annotations)
   "Disassembles BYTES from START below END.  ADDRESS is the address of START.
 ANNOTATIONS is a function from (offset length) to a list of strings printed after the line."
-  (let ((cursor (make-cursor bytes start end))
-        (*package* (find-package "LAP"))
+  (let ((*package* (find-package "LAP"))
         (*print-case* :downcase)
         (*print-pretty* nil))
-    (loop while (< (cursor-position cursor) end)
-          do (let ((here (cursor-position cursor)))
-               (multiple-value-bind (instruction target)
-                   (handler-case (decode-instruction! cursor)
-                     (decode-failure ()
-                       (setf (cursor-position cursor) (1+ here))
-                       (values (list :data :byte (aref bytes here)) nil)))
-                 (let ((length (- (cursor-position cursor) here)))
-                   (format stream "    ~8,'0X  ~{~2,'0X~^ ~}~VT~S~@[  ; -> ~8,'0X~]~{  ; ~A~}~%"
-                           (+ address (- here start))
-                           (coerce (subseq bytes here (+ here length)) 'list)
-                           (+ 14 (* 3 8))
-                           instruction
-                           (and target (+ address (- target start)))
-                           (funcall annotations (- here start) length))))))))
+    (map-instructions
+     (lambda (instruction here next target)
+       (format stream "    ~8,'0X  ~{~2,'0X~^ ~}~VT~S~@[  ; -> ~8,'0X~]~{  ; ~A~}~%"
+               (+ address (- here start))
+               (coerce (subseq bytes here next) 'list)
+               (+ 14 (* 3 8))
+               instruction
+               (and target (+ address (- target start)))
+               (funcall annotations (- here start) (- next here))))
+     bytes start end)))
 
 ;;; COFF objects
 
