@@ -74,6 +74,7 @@ Define reusable macros, constants, and aliases in Common Lisp, outside the quote
 
 - **Macros** receive unevaluated arguments and return one item, a list of items, `(:splice ...)`, `(:progn ...)`, or `nil` for no output. LAP recursively expands macro calls before resolving aliases.
 - **Constants** use non-keyword names. `def`, `:def`, `equ`, and `:equ` are equivalent. Integer expressions work in immediates, displacements, index scales, numeric `:data` values, and `:zero` counts. For example, `(:data :word (1- (ash 1 16)))` emits `#xFF #xFF`.
+- **Labels** use keywords. An uninterned symbol also names a label, unless it names a constant, so a program that generates code can use `(gensym)` instead of filling the `KEYWORD` package. In an object file, labels are found by name, so no two of them can have the same one.
 - **Aliases** use symbols or keywords. `alias` and `:alias` can name a register, another alias, or an entire operand such as `(alias slot (@ (+ :rsp 8)))`. Local definitions apply across sections and do not change the global definitions.
 
 Use `(lap:expand-lap-macros program)` to inspect the expanded items after alias substitution but before constant folding. See the [grammar](lap-grammar.md#8-assembler) for evaluation order and scope.

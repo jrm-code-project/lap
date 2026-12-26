@@ -17,7 +17,7 @@ hex_integer       = "#x" , hex_digit , { hex_digit } ;
 integer_literal   = integer | hex_integer ;
 
 symbol_char       = "A"..."Z" | "a"..."z" | "0"..."9" | "-" | "_" | "?" | "!" | "$" ;
-label_symbol      = ":" , symbol_char , { symbol_char } ;
+label_symbol      = ":" , symbol_char , { symbol_char }   (* or an uninterned symbol that names no constant *) ;
 
 constant_name     = symbol_char , { symbol_char } ;  (* non-keyword symbol *)
 constant_form     = integer_literal | constant_name | lisp_value | symbol_value

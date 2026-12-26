@@ -28,14 +28,14 @@
     (and actual (string= actual name))))
 
 (defun label-item? (item)
-  (or (and item (keywordp item))
+  (or (label? item)
       (and (consp item) (eq (car item) :label))))
 
 (defun label-item-name (item)
   (if (consp item) (second item) item))
 
 (defun label-operand? (operand)
-  (and operand (keywordp operand) (not (register? operand)) (not (segment-register? operand))))
+  (and (label? operand) (not (register? operand)) (not (segment-register? operand))))
 
 ;;; Registers
 

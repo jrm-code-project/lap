@@ -28,6 +28,14 @@
   (fiveam:is (equalp #(5 0 0 0 0 0 0 0 0) (assemble '((:data :dword (:diff :b :a)) :a (:data :zero 5) :b))))
   (fiveam:is (equalp #(4 0 0 0 0 0 0 0) (assemble '((:data :dword (:rel :x)) (:data :zero 4) :x)))))
 
+(fiveam:test (sections-uninterned-labels :suite lap-suite)
+  "Uninterned labels get symbols by their names, so two in one object cannot share one."
+  (flet ((program (first second) `(,first (ret) ,second (ret))))
+    (fiveam:is (equal '("ONE" "TWO")
+                      (mapcar #'object-symbol-name
+                              (object-image-symbols (assemble-sections (program (make-symbol "ONE") (make-symbol "TWO")))))))
+    (fiveam:signals assembly-error (assemble-sections (program (make-symbol "SAME") (make-symbol "SAME"))))))
+
 (fiveam:test (sections-object :suite lap-suite)
   (let* ((program '((:section :text) (:global :f) (:type :f :function)
                     :f (call :g) (ret)

@@ -47,6 +47,15 @@
   (and (symbolp name) (not (keywordp name))
        (not (register? name)) (not (segment-register? name))))
 
+(defun label? (object)
+  "True for a symbol that can name a label: a keyword, or an uninterned symbol, as GENSYM and MAKE-SYMBOL
+make, unless it names a constant. Uninterned labels are for generated code: nothing keeps them once the
+program is gone."
+  (and (symbolp object)
+       (or (keywordp object)
+           (and (null (symbol-package object))
+                (not (nth-value 1 (gethash object *assembler-constants*)))))))
+
 (defun constant-operator? (operator)
   "Recognize only the Common Lisp operators allowed in integer expressions."
   (and (member operator '(+ - * / floor ceiling round truncate mod rem
@@ -76,7 +85,7 @@
          (cond ((size-keyword? operand) operand)
                ((register? operand) (list :r (register-width operand)))
                ((segment-register? operand) '(:r :segment))
-               ((keywordp operand) :l)
+               ((label? operand) :l)
                (t operand)))
         ((memory-form? operand) :m)
         ((eq (car operand) :offset) :i)

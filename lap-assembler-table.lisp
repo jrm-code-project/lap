@@ -148,7 +148,7 @@ stream windows they occupy."
                      ((and (eql operand 10) (eql other 15))
                       (list :is4-low))
                      (t (list :const operand)))))
-                ((and (keywordp operand) (not (register? operand)) (not (segment-register? operand)))
+                ((and (label? operand) (not (register? operand)) (not (segment-register? operand)))
                  (let ((window (find-window stream (- target consumed) used t)))
                    (if window
                        (progn (push window used)

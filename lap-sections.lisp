@@ -198,6 +198,9 @@
                                        3))))
              (known (let ((hash (make-hash-table :test #'equal)))
                       (dolist (symbol table hash)
+                        ;; an object finds its symbols by name, which two uninterned labels may share
+                        (when (gethash (object-symbol-name symbol) hash)
+                          (assembly-failure "Two labels are named ~S" (object-symbol-name symbol)))
                         (setf (gethash (object-symbol-name symbol) hash) t))))
              (images
                (loop for (builder code relocations characteristics) in assembled
