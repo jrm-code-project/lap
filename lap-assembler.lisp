@@ -9,7 +9,9 @@
 ;;; lap-assembler-table.lisp).  Pass 1 lays the program out: it encodes every item
 ;;; against the label addresses of the previous round until the addresses stop
 ;;; changing.  Branch sizes can only grow from round to round, so this terminates.
-;;; Pass 2 emits the bytes using the final addresses.
+;;; An item whose encoding depends on no address is encoded once, and after the first
+;;; round a sequence of them costs one step.  Pass 2 copies the bytes together and
+;;; stores the relative displacements.
 
 (in-package "LAP")
 
@@ -152,11 +154,9 @@
                         (t (substitute-aliases item))))
                 items))))
 
-(defvar *assembler-labels* (make-hash-table :test #'eq)
-  "Label addresses computed by the previous layout round.")
-
 (defvar *assembler-defined* (make-hash-table :test #'eq)
-  "The labels defined by the program being assembled.")
+  "Maps the labels defined by the program being assembled to their cells.  The CAR of a cell is the
+address computed by the previous layout round, or NIL in the first one; the CDR is this round's.")
 
 (defvar *assembler-pc* 0
   "Address of the item being encoded.")
@@ -169,29 +169,28 @@
 embed absolute label addresses are rejected.")
 
 (defvar *assembler-externs* (make-hash-table :test #'eq)
-  "Labels with fixed addresses supplied by the caller (for example import address slots).")
+  "Maps labels with fixed addresses supplied by the caller (for example import address slots) to
+cells whose CAR is the address.")
 
 (defvar *assembler-relocatable* nil
   "When true, references to labels the program does not define (and absolute references
 to its own labels) are left for a linker: the addend is stored in the code and the
-relocation is recorded in *FIXUP-RECORDS*.")
-
-(defvar *fixup-records* nil
-  "An EQ hash table from emitted byte vectors to lists of (offset label kind), where KIND is
-:rel32, :addr32 or :addr64.")
+relocation is recorded as (offset label kind), KIND being :rel32, :addr32 or :addr64.")
 
 (defun relocation-needed? (fixup-kind label)
   (and *assembler-relocatable*
        (or (not (gethash label *assembler-defined*))
            (member fixup-kind (quote (:abs-disp :abs-imm))))))
 
+(defun label-cell (label)
+  "The cell that holds the address of LABEL."
+  (or (gethash label *assembler-externs*)
+      (gethash label *assembler-defined*)
+      (assembly-failure "Undefined label ~S" label)))
+
 (defun label-value (label)
   (setf *layout-dependent* t)
-  (multiple-value-bind (address extern?) (gethash label *assembler-externs*)
-    (when extern? (return-from label-value address)))
-  (unless (gethash label *assembler-defined*)
-    (assembly-failure "Undefined label ~S" label))
-  (gethash label *assembler-labels* *assembler-pc*))
+  (or (car (label-cell label)) *assembler-pc*))
 
 ;;; Memory operands
 
@@ -278,12 +277,12 @@ relocation is recorded in *FIXUP-RECORDS*.")
           (setf base :rip))
         (when (and index (member index '(:rip :eip))) (fail))
         (when (and (member base '(:rip :eip)) index) (fail))
-        (let ((widths (remove-duplicates
-                       (loop for register in (list base index)
-                             when (and register (not (vector-register? register)))
-                               collect (register-width register)))))
-          (when (cdr widths) (fail))
-          (when (and widths (not (member (first widths) '(:qword :dword)))) (fail)))
+        (flet ((address-width (register)
+                 (and register (not (vector-register? register)) (register-width register))))
+          (let ((base-width (address-width base))
+                (index-width (address-width index)))
+            (when (and base-width index-width (not (eq base-width index-width))) (fail))
+            (unless (member (or base-width index-width) '(nil :qword :dword)) (fail))))
         (make-effective-address :base base :index index :scale scale
                                 :displacement displacement :label label :segment segment)))))
 
@@ -318,7 +317,7 @@ relocation is recorded in *FIXUP-RECORDS*.")
 (defun encode-memory (address factor)
   (let* ((base (effective-address-base address))
          (index (effective-address-index address))
-         (scale-bits (position (effective-address-scale address) '(1 2 4 8)))
+         (scale-bits (ecase (effective-address-scale address) (1 0) (2 1) (4 2) (8 3)))
          (displacement (effective-address-displacement address))
          (label (effective-address-label address))
          (index-index (and index (register-index index))))
@@ -355,12 +354,6 @@ relocation is recorded in *FIXUP-RECORDS*.")
   (let ((bits (* 8 size)))
     (<= (- (ash 1 (1- bits))) value (1- (ash 1 (1- bits))))))
 
-(defun immediate-fits? (value size signed? operand-bytes)
-  (let ((bits (* 8 size)))
-    (if (and signed? (< size operand-bytes))
-        (signed-fits? value size)
-        (<= (- (ash 1 (1- bits))) value (1- (ash 1 bits))))))
-
 (defun key-operand-bytes (key)
   "Width in bytes of the operation described by the shape KEY (4 when unknown)."
   (dolist (class (cdr key) 4)
@@ -369,8 +362,17 @@ relocation is recorded in *FIXUP-RECORDS*.")
       (when width
         (return (or (ignore-errors (width-bytes width)) 4))))))
 
-(defun little-endian-bytes (value size)
-  (loop for i below size collect (ldb (byte 8 (* 8 i)) value)))
+(defun immediate-fits? (value size signed? key)
+  "True if VALUE can be a SIZE-byte immediate of an instruction with the shape KEY.  An immediate
+that the processor sign-extends to a wider operand must be in the signed range."
+  (or (signed-fits? value size)
+      (and (<= 0 value (1- (ash 1 (* 8 size))))
+           (not (and signed? (< size (key-operand-bytes key)))))))
+
+(defun store-little-endian! (bytes start size value)
+  "Store the low SIZE bytes of the integer VALUE into the octet vector BYTES at START."
+  (dotimes (i size)
+    (setf (aref bytes (+ start i)) (ldb (byte 8 (* 8 i)) value))))
 
 (defun segment-prefix-byte (segment)
   (ecase segment (:es #x26) (:cs #x2E) (:ss #x36) (:ds #x3E) (:fs #x64) (:gs #x65)))
@@ -391,34 +393,35 @@ relocation is recorded in *FIXUP-RECORDS*.")
 
 (defun role-fits? (role operand template)
   (ecase (first role)
-    (:fixed (eq operand (second role)))
-    (:const (equal operand (second role)))
-    (:imm (destructuring-bind (size signed? offset) (rest role)
-            (declare (ignore offset))
-            (cond ((integerp operand)
-                   (immediate-fits? operand size signed?
-                                    (key-operand-bytes (template-key template))))
-                  ((label-immediate? operand) (>= size 4))
-                  (t nil))))
-    (:rel (and (label? operand) (not (register? operand))))
-    (:moffs (and (effective-address-p operand)
-                 (address-absolute? operand)))
+    ((:fixed) (eq operand (second role)))
+    ((:const) (equal operand (second role)))
+    ((:imm)
+     (cond ((integerp operand)
+            (immediate-fits? operand (second role) (third role) (template-key template)))
+           ((label-immediate? operand) (>= (second role) 4))
+           (t nil)))
+    ((:rel) (and (label? operand) (not (register? operand))))
+    ((:moffs) (and (effective-address-p operand)
+                   (address-absolute? operand)))
     ((:reg :vvvv :is4 :opreg) (not (effective-address-p operand)))
-    (:rm (if (effective-address-p operand)
-             (eq (template-mode template) :mem)
-             (eq (template-mode template) :reg)))
-    (:is4-low (and (integerp operand) (<= 0 operand 15)))))
+    ((:rm) (eq (template-mode template) (if (effective-address-p operand) :mem :reg)))
+    ((:is4-low) (and (integerp operand) (<= 0 operand 15)))))
 
 (defun template-fits? (template operands)
-  (let ((roles (template-roles template)))
-    (and (= (length roles) (length operands))
-         (every (lambda (role operand) (role-fits? role operand template)) roles operands)
-         (let ((memory (find-if #'effective-address-p operands)))
-           (if memory
-               (let ((index (effective-address-index memory)))
-                 (eql (template-vsib template)
-                      (and index (vector-register? index) (register-width index))))
-               (null (template-vsib template)))))))
+  "True if there is an operand for each role of TEMPLATE, and each can play its role."
+  (let next ((roles (template-roles template))
+             (remaining operands)
+             (memory nil))
+    (cond ((and (consp roles) (consp remaining))
+           (let ((operand (first remaining)))
+             (and (role-fits? (first roles) operand template)
+                  (next (rest roles) (rest remaining)
+                        (or memory (and (effective-address-p operand) operand))))))
+          ((or roles remaining) nil)
+          (t
+           (let ((index (and memory (effective-address-index memory))))
+             (eq (template-vsib template)
+                 (and index (vector-register? index) (register-width index))))))))
 
 ;;; Encoding one instruction with one template
 
@@ -428,15 +431,16 @@ relocation is recorded in *FIXUP-RECORDS*.")
 (defun bit-of (value bit)
   (if (and value (logbitp bit value)) 1 0))
 
-(defun build-instruction (template operands decoration prefixes)
-  "The bytes of the instruction at *ASSEMBLER-PC*, or NIL when an operand does not reach."
+(defun build-instruction (template operands decoration prefixes &optional limit)
+  "The bytes of the instruction at *ASSEMBLER-PC*, or NIL when an operand does not reach.
+Also return NIL, without building anything, when the encoding is not shorter than LIMIT.
+The second value lists the relocations for a linker; the third is the offset of the displacement
+of a RIP-relative memory operand that names a label."
   (let* ((roles (template-roles template))
          (kind (template-kind template))
-         (reg nil) (rm nil) (memory nil) (vvvv nil) (is4 nil) (is4-low 0) (opreg nil)
-         (rex-needed? nil) (high-byte? nil)
-         (immediates '())
-         (operand-bytes (key-operand-bytes (template-key template)))
-         (addr32? nil))
+         (reg nil) (rm nil) (memory nil) (vvvv nil) (is4? nil) (is4 0) (is4-low 0) (opreg nil)
+         (rex-needed? nil) (high-byte? nil) (addr32? nil)
+         (area-size 0))
     (flet ((note (register)
              (cond ((member register '(:spl :bpl :sil :dil)) (setf rex-needed? t))
                    ((member register *legacy-high-byte-registers*) (setf high-byte? t)))
@@ -447,20 +451,17 @@ relocation is recorded in *FIXUP-RECORDS*.")
                  ((:fixed :const) (when (and operand (symbolp operand)) (note operand)))
                  (:reg (setf reg (note operand)))
                  (:vvvv (setf vvvv (note operand)))
-                 (:is4 (setf is4 (note operand)))
-                 (:is4-low (setf is4-low operand))
+                 (:is4 (setf is4? t is4 (note operand)))
+                 (:is4-low (setf is4? t is4-low operand))
                  (:opreg (setf opreg (note operand)))
                  (:rm (if (effective-address-p operand)
                           (setf memory operand)
                           (setf rm (note operand))))
                  ((:imm :rel :moffs)
-                  (push (list (fourth role) (second role) operand (first role) (third role))
-                        immediates)))))
+                  (when (and (eq (first role) :moffs) (= (second role) 4)) (setf addr32? t))
+                  (setf area-size (max area-size (+ (second role) (fourth role))))))))
+    (when is4? (setf area-size (max area-size 1)))
     (when (and memory (address-32? memory)) (setf addr32? t))
-    (when (some (lambda (immediate)
-                  (and (eq (fourth immediate) :moffs) (= (second immediate) 4)))
-                immediates)
-      (setf addr32? t))
     (let* ((evex? (eq kind :evex))
            (broadcast (getf decoration :broadcast))
            (rounding (getf decoration :rounding))
@@ -491,148 +492,144 @@ relocation is recorded in *FIXUP-RECORDS*.")
         (assembly-failure "Rounding and SAE need register operands"))
       (let* ((segment (and memory (effective-address-segment memory)))
              (mode (template-mode template))
-             (modrm-reg (logand (or reg (template-reg-field template) 0) 7))
-             (modrm
-               (and mode
-                    (if encoding
-                        (logior (ash (memory-encoding-mod encoding) 6) (ash modrm-reg 3)
-                                (memory-encoding-rm encoding))
-                        (logior #xC0 (ash modrm-reg 3)
-                                (logand (or rm (template-rm-field template) 0) 7)))))
              (sib (and encoding (memory-encoding-sib encoding)))
              (disp-size (if encoding (memory-encoding-disp-size encoding) 0))
-             (fixups '())
-             (disp-bytes
-               (cond ((zerop disp-size) nil)
-                     ((memory-encoding-fixup encoding)
-                      (push (list (memory-encoding-fixup encoding)
-                                  (+ 1 (if sib 1 0)) 4 (effective-address-label memory)
-                                  (effective-address-displacement memory) t 4)
-                            fixups)
-                      (make-list 4 :initial-element 0))
-                     (t (let* ((displacement (effective-address-displacement memory))
-                               (stored (if (= disp-size 1) (/ displacement factor) displacement)))
-                          (unless (signed-fits? stored disp-size)
-                            (assembly-failure "Displacement ~D out of range" displacement))
-                          (little-endian-bytes stored disp-size)))))
-             (area-start (+ (if modrm 1 0) (if sib 1 0) (length disp-bytes)))
-             (is4? (find-if (lambda (role) (member (first role) '(:is4 :is4-low))) roles))
-             (area-size (max (if is4? 1 0)
-                             (reduce #'max immediates
-                                     :key (lambda (immediate)
-                                            (+ (first immediate) (second immediate)))
-                                     :initial-value 0)))
-             (area (make-list area-size :initial-element 0)))
-        (when is4?
-          (setf (first area) (logior (ash (logand (or is4 0) 15) 4) (logand is4-low 15))))
-        (dolist (immediate immediates)
-          (destructuring-bind (offset size operand role-kind signed?) immediate
-            (flet ((store (value)
-                     (loop for byte in (little-endian-bytes value size)
-                           for i from offset
-                           do (setf (nth i area) byte))))
-              (ecase role-kind
-                (:imm (if (integerp operand)
-                          (store operand)
-                          (push (list :abs-imm (+ area-start offset) size (second operand)
-                                      0 signed? operand-bytes)
-                                fixups)))
-                (:rel (push (list :rel (+ area-start offset) size operand 0 t 4) fixups))
-                (:moffs (store (effective-address-displacement operand)))))))
-        (let* ((rex-bits (logior (ash w 3) (ash r3 2) (ash x3 1) b3))
-               (rex? (or (plusp rex-bits) rex-needed?))
-               (opcode (+ (template-opcode template) (if opreg (logand opreg 7) 0)))
-               (map (template-map template))
-               (lead (template-lead template))
-               (own-prefixes (append prefixes
-                                     (and segment (list (segment-prefix-byte segment)))))
-               (own-prefixes (if (and addr32? (not (member #x67 own-prefixes)))
-                                 (append own-prefixes '(#x67))
-                                 own-prefixes))
-               (head
-                 (ecase kind
-                   (:legacy
-                    (when (and rex? high-byte?)
-                      (assembly-failure "AH/CH/DH/BH cannot be used with a REX prefix"))
-                    (append own-prefixes lead
-                            (and rex? (list (logior #x40 rex-bits)))
-                            (ecase map (0 nil) (1 '(#x0F)) (2 '(#x0F #x38)) (3 '(#x0F #x3A)))
-                            (list opcode)))
-                   (:vex
-                    (let ((vvvv-field (logxor 15 (logand v-index 15)))
-                          (l (template-l template)))
-                      (append own-prefixes
-                              (if (and (= map 1) (= w 0) (= x3 0) (= b3 0))
-                                  (list #xC5
-                                        (logior (ash (- 1 r3) 7) (ash vvvv-field 3)
-                                                (ash l 2) lead))
-                                  (list #xC4
-                                        (logior (ash (- 1 r3) 7) (ash (- 1 x3) 6)
-                                                (ash (- 1 b3) 5) map)
-                                        (logior (ash w 7) (ash vvvv-field 3) (ash l 2) lead)))
-                              (list opcode))))
-                   (:evex
-                    (let ((vvvv-field (logxor 15 (logand v-index 15)))
-                          (ll (if rounding
-                                  (position rounding '(:rn :rd :ru :rz))
-                                  (template-l template))))
-                      (append own-prefixes
-                              (list #x62
-                                    (logior (ash (- 1 r3) 7) (ash (- 1 x3) 6) (ash (- 1 b3) 5)
-                                            (ash (- 1 r4) 4) map)
-                                    (logior (ash w 7) (ash vvvv-field 3) 4 lead)
-                                    (logior (if zero? #x80 0) (ash ll 5)
-                                            (if (or broadcast rounding sae) #x10 0)
-                                            (ash (- 1 v4) 3)
-                                            (if mask (register-index mask) 0))
-                                    opcode)))))))
-          (let* ((tail (append (and modrm (list modrm)) (and sib (list sib))
-                               disp-bytes area))
-                 (total (+ (length head) (length tail)))
-                 (bytes (make-array total :element-type '(unsigned-byte 8)
-                                          :initial-contents (append head tail))))
-            (let ((records '()))
-            (dolist (fixup fixups)
-              (destructuring-bind (fixup-kind position size label addend signed? width) fixup
-                (when (and *pic-mode* (member fixup-kind '(:abs-disp :abs-imm)))
-                  (assembly-failure "Position-independent code violation: label ~S cannot be resolved as ~A. Use (@ (+ :RIP ~S)) or LEA with RIP-relative addressing instead."
-                                    label
-                                    (if (eq fixup-kind :abs-disp)
-                                        "an absolute displacement"
-                                        "an absolute immediate")
-                                    label))
-                (if (relocation-needed? fixup-kind label)
-                  (progn
-                  (when (and (eq fixup-kind :rel) (/= size 4))
-                    (return-from build-instruction nil))
-                  (let* ((offset (+ (length head) position))
-                         (trailing (- total (+ offset size)))
-                         (value (if (member fixup-kind (quote (:rel :rip))) (- addend trailing) addend)))
-                    (loop for byte in (little-endian-bytes value size)
-                          for i from offset
-                          do (setf (aref bytes i) byte))
-                    (push (list offset label
-                                (cond ((member fixup-kind (quote (:rel :rip))) :rel32)
-                                      ((= size 8) :addr64)
-                                      (t :addr32)))
-                          records)))
-                (let* ((target (+ (label-value label) addend))
-                       (value (if (member fixup-kind '(:rel :rip))
-                                  (- target (+ *assembler-pc* total))
-                                  target)))
-                  (when (and (eq fixup-kind :rip) (not (signed-fits? value 4)))
-                    (assembly-failure "RIP-relative displacement ~D to label ~S does not fit in a signed 32-bit offset"
-                                      value label))
-                  (unless (if (eq fixup-kind :abs-imm)
-                              (immediate-fits? value size signed? width)
-                              (signed-fits? value size))
-                    (return-from build-instruction nil))
-                  (loop for byte in (little-endian-bytes value size)
-                        for i from (+ (length head) position)
-                        do (setf (aref bytes i) byte))))))
-            (when (and records *fixup-records*)
-              (setf (gethash bytes *fixup-records*) records)))
-            bytes))))))
+             (disp-fixup (and encoding (memory-encoding-fixup encoding)))
+             (stored-displacement
+               (if (or disp-fixup (zerop disp-size))
+                   0
+                   (let* ((displacement (effective-address-displacement memory))
+                          (stored (if (= disp-size 1) (/ displacement factor) displacement)))
+                     (unless (signed-fits? stored disp-size)
+                       (assembly-failure "Displacement ~D out of range" displacement))
+                     stored)))
+             (map (template-map template))
+             (lead (template-lead template))
+             (rex-bits (logior (ash w 3) (ash r3 2) (ash x3 1) b3))
+             (rex? (or (plusp rex-bits) rex-needed?))
+             (vex2? (and (eq kind :vex) (= map 1) (= w 0) (= x3 0) (= b3 0)))
+             (addr32? (and addr32? (not (member #x67 prefixes))))
+             (tail-start (+ (length prefixes) (if segment 1 0) (if addr32? 1 0)
+                            (ecase kind
+                              (:legacy (+ (length lead) (if rex? 1 0) (if (zerop map) 1 (if (= map 1) 2 3))))
+                              (:vex (if vex2? 3 4))
+                              (:evex 5))))
+             (disp-start (+ tail-start (if mode 1 0) (if sib 1 0)))
+             (area-start (+ disp-start disp-size))
+             (total (+ area-start area-size)))
+        (when (and (eq kind :legacy) rex? high-byte?)
+          (assembly-failure "AH/CH/DH/BH cannot be used with a REX prefix"))
+        (when (and limit (>= total limit))
+          (return-from build-instruction nil))
+        (let ((bytes (make-array total :element-type '(unsigned-byte 8) :initial-element 0))
+              (position 0)
+              (records '()))
+          (flet ((emit (byte)
+                   (setf (aref bytes position) byte)
+                   (incf position))
+                 ;; False when the label is out of reach.
+                 (fix (fixup-kind offset size label addend signed?)
+                   (when (and *pic-mode* (member fixup-kind '(:abs-disp :abs-imm)))
+                     (assembly-failure "Position-independent code violation: label ~S cannot be resolved as ~A. Use (@ (+ :RIP ~S)) or LEA with RIP-relative addressing instead."
+                                       label
+                                       (if (eq fixup-kind :abs-disp)
+                                           "an absolute displacement"
+                                           "an absolute immediate")
+                                       label))
+                   (cond
+                     ((relocation-needed? fixup-kind label)
+                      (unless (and (eq fixup-kind :rel) (/= size 4))
+                        (store-little-endian! bytes offset size
+                                              (if (member fixup-kind '(:rel :rip))
+                                                  (- addend (- total (+ offset size)))
+                                                  addend))
+                        (push (list offset label
+                                    (cond ((member fixup-kind '(:rel :rip)) :rel32)
+                                          ((= size 8) :addr64)
+                                          (t :addr32)))
+                              records)
+                        t))
+                     (t
+                      (let* ((target (+ (label-value label) addend))
+                             (value (if (member fixup-kind '(:rel :rip))
+                                        (- target (+ *assembler-pc* total))
+                                        target)))
+                        (when (and (eq fixup-kind :rip) (not (signed-fits? value 4)))
+                          (assembly-failure "RIP-relative displacement ~D to label ~S does not fit in a signed 32-bit offset"
+                                            value label))
+                        (when (if (eq fixup-kind :abs-imm)
+                                  (immediate-fits? value size signed? (template-key template))
+                                  (signed-fits? value size))
+                          (store-little-endian! bytes offset size value)
+                          t))))))
+            (dolist (prefix prefixes) (emit prefix))
+            (when segment (emit (segment-prefix-byte segment)))
+            (when addr32? (emit #x67))
+            (ecase kind
+              (:legacy
+               (dolist (byte lead) (emit byte))
+               (when rex? (emit (logior #x40 rex-bits)))
+               (unless (zerop map) (emit #x0F))
+               (ecase map ((0 1) nil) (2 (emit #x38)) (3 (emit #x3A)))
+               (emit (+ (template-opcode template) (if opreg (logand opreg 7) 0))))
+              (:vex
+               (let ((payload (logior (ash (logxor 15 (logand v-index 15)) 3)
+                                      (ash (template-l template) 2) lead)))
+                 (cond (vex2?
+                        (emit #xC5)
+                        (emit (logior (ash (- 1 r3) 7) payload)))
+                       (t
+                        (emit #xC4)
+                        (emit (logior (ash (- 1 r3) 7) (ash (- 1 x3) 6) (ash (- 1 b3) 5) map))
+                        (emit (logior (ash w 7) payload)))))
+               (emit (template-opcode template)))
+              (:evex
+               (emit #x62)
+               (emit (logior (ash (- 1 r3) 7) (ash (- 1 x3) 6) (ash (- 1 b3) 5)
+                             (ash (- 1 r4) 4) map))
+               (emit (logior (ash w 7) (ash (logxor 15 (logand v-index 15)) 3) 4 lead))
+               (emit (logior (if zero? #x80 0)
+                             (ash (if rounding
+                                      (position rounding '(:rn :rd :ru :rz))
+                                      (template-l template))
+                                  5)
+                             (if (or broadcast rounding sae) #x10 0)
+                             (ash (- 1 v4) 3)
+                             (if mask (register-index mask) 0)))
+               (emit (template-opcode template))))
+            (when mode
+              (let ((modrm-reg (logand (or reg (template-reg-field template) 0) 7)))
+                (emit (if encoding
+                          (logior (ash (memory-encoding-mod encoding) 6) (ash modrm-reg 3)
+                                  (memory-encoding-rm encoding))
+                          (logior #xC0 (ash modrm-reg 3)
+                                  (logand (or rm (template-rm-field template) 0) 7))))))
+            (when sib (emit sib))
+            (unless (or disp-fixup (zerop disp-size))
+              (store-little-endian! bytes disp-start disp-size stored-displacement))
+            (when is4?
+              (setf (aref bytes area-start)
+                    (logior (ash (logand is4 15) 4) (logand is4-low 15))))
+            (loop for role in roles
+                  for operand in operands
+                  do (when (member (first role) '(:imm :rel :moffs))
+                       (destructuring-bind (role-kind size signed? offset) role
+                         (let ((start (+ area-start offset)))
+                           (cond ((eq role-kind :moffs)
+                                  (store-little-endian! bytes start size
+                                                        (effective-address-displacement operand)))
+                                 ((eq role-kind :rel)
+                                  (unless (fix :rel start size operand 0 t)
+                                    (return-from build-instruction nil)))
+                                 ((integerp operand)
+                                  (store-little-endian! bytes start size operand))
+                                 ((not (fix :abs-imm start size (second operand) 0 signed?))
+                                  (return-from build-instruction nil)))))))
+            (when disp-fixup
+              (unless (fix disp-fixup disp-start 4 (effective-address-label memory)
+                           (effective-address-displacement memory) t)
+                (return-from build-instruction nil))))
+          (values bytes records (and (eq disp-fixup :rip) disp-start)))))))
 
 ;;; Choosing among the templates
 
@@ -660,9 +657,25 @@ relocation is recorded in *FIXUP-RECORDS*.")
            (find-symbol (string-upcase (symbol-name name)) "LAP"))
       (assembly-failure "Bad instruction name ~S" name)))
 
+(defun relative-reference (template operands size displacement-offset only-shape?)
+  "Describe the only address in an instruction of SIZE bytes, as (offset width label addend) of a
+displacement from its end, when another address could not call for another encoding: a branch of a
+single shape, or a RIP-relative memory operand, whose displacement is at DISPLACEMENT-OFFSET."
+  (let ((roles (template-roles template)))
+    (cond ((and only-shape? (null (rest roles)) (eq (first (first roles)) :rel))
+           (let ((width (second (first roles))))
+             (list (- size width) width (first operands) 0)))
+          ((and displacement-offset
+                (notany (lambda (operand)
+                          (or (label-immediate? operand)
+                              (and (label? operand) (not (register? operand)))))
+                        operands))
+           (let ((memory (find-if #'effective-address-p operands)))
+             (list displacement-offset 4 (effective-address-label memory)
+                   (effective-address-displacement memory)))))))
+
 (defun assemble-instruction (item floor)
-  "Select the shortest encoding. For a single shape with just a relative
-operand, also return the trailing displacement width and target label."
+  "Select the shortest encoding. Returns its bytes, its relocations and its RELATIVE-REFERENCE."
   (let ((prefixes '())
         (current item))
     (loop while (and (consp current) (wrapper-prefix-byte (car current)))
@@ -679,18 +692,27 @@ operand, also return the trailing displacement width and target label."
                (parsed (remove-if #'size-keyword? (mapcar #'parse-operand operands)))
                (candidates (lookup-candidates key))
                (best nil)
-               (best-roles nil)
+               (best-template nil)
+               (best-offset nil)
+               (best-records nil)
                (keys '())
                (errors '()))
           (dolist (entry candidates)
             (dolist (template (cdr entry))
               (when (template-fits? template parsed)
                 (handler-case
-                    (let ((bytes (build-instruction template parsed decoration prefixes)))
+                    ;; Once a shape has an encoding, only a shorter one of that shape matters.
+                    (multiple-value-bind (bytes records offset)
+                        (build-instruction template parsed decoration prefixes
+                                           (and (member (car entry) keys :test #'eq)
+                                                (length best)))
                       (when (and bytes (>= (length bytes) floor))
                         (pushnew (car entry) keys :test #'equal)
                         (when (or (null best) (< (length bytes) (length best)))
-                          (setf best bytes best-roles (template-roles template)))))
+                          (setf best bytes
+                                best-records records
+                                best-template template
+                                best-offset offset))))
                   (assembly-error (condition) (push condition errors))))))
           (cond ((null best)
                  (if errors
@@ -698,10 +720,9 @@ operand, also return the trailing displacement width and target label."
                      (assembly-failure "No encoding for ~S" item)))
                 ((cdr keys)
                  (assembly-failure "Ambiguous operand size in ~S; add a size keyword" item))
-                (t (values best (and (null (rest candidates)) (null (rest best-roles))
-                                     (eq (first (first best-roles)) :rel)
-                                     (second (first best-roles)))
-                           (first parsed)))))))))
+                (t (values best best-records
+                           (relative-reference best-template parsed (length best) best-offset
+                                               (null (rest candidates)))))))))))
 
 ;;; Data and directives
 
@@ -713,24 +734,29 @@ operand, also return the trailing displacement width and target label."
           (assembly-failure "Bad data directive ~S" item))
         (return-from data-bytes
           (make-array count :element-type '(unsigned-byte 8) :initial-element 0))))
-    (let ((width (ecase size (:byte 1) (:word 2) (:dword 4) (:qword 8)))
-          (bytes '())
-          (records '()))
+    (let* ((width (ecase size (:byte 1) (:word 2) (:dword 4) (:qword 8)))
+           (total (let ((total 0))
+                    (dolist (value values total)
+                      (incf total (if (and (stringp value) (eq size :byte)) (length value) width)))))
+           (bytes (make-array total :element-type '(unsigned-byte 8) :initial-element 0))
+           (position 0)
+           (records '()))
       (flet ((emit-number (number)
                (unless (<= (- (ash 1 (1- (* 8 width)))) number (1- (ash 1 (* 8 width))))
                  (assembly-failure "Data value ~D does not fit ~S" number size))
-               (dolist (byte (little-endian-bytes number width))
-                 (push byte bytes)))
+               (store-little-endian! bytes position width number)
+               (incf position width))
              (emit-relocation (label kind)
-               (push (list (length bytes) label kind) records)
-               (dotimes (i width) (push 0 bytes)))
+               (push (list position label kind) records)
+               (incf position width))
              (require-dword (value)
                (unless (= width 4)
                  (assembly-failure "~S needs a dword" value))))
         (dolist (value values)
           (cond ((and (stringp value) (eq size :byte))
                  (loop for character across value
-                       do (push (char-code character) bytes)))
+                       do (setf (aref bytes position) (char-code character))
+                          (incf position)))
                 ;; (:rel x): x minus the end of this dword, for rip-style tables
                 ((and (consp value) (eq (car value) :rel))
                  (require-dword value)
@@ -738,7 +764,7 @@ operand, also return the trailing displacement width and target label."
                    (if (relocation-needed? :rel label)
                        (emit-relocation label :rel32)
                        (emit-number (- (label-value label)
-                                       (+ *assembler-pc* (length bytes) 4))))))
+                                       (+ *assembler-pc* position 4))))))
                 ;; (:diff a b): a - b, for jump tables and pc-to-source maps
                 ((and (consp value) (eq (car value) :diff))
                  (emit-number (- (label-value (second value)) (label-value (third value)))))
@@ -762,10 +788,7 @@ operand, also return the trailing displacement width and target label."
                                     ((label? value) (label-value value))
                                     ((label-immediate? value) (label-value (second value)))
                                     (t (assembly-failure "Bad data value ~S" value))))))))
-      (let ((result (coerce (nreverse bytes) '(simple-array (unsigned-byte 8) (*)))))
-        (when (and records *fixup-records*)
-          (setf (gethash result *fixup-records*) (nreverse records)))
-        result))))
+      (values bytes (nreverse records)))))
 
 (defun align-bytes (item)
   (destructuring-bind (boundary &optional (fill #x90)) (cdr item)
@@ -794,69 +817,123 @@ operand, also return the trailing displacement width and target label."
 
 ;;; Layout and emission
 
-(defun labels-equal? (a b)
-  (and (= (hash-table-count a) (hash-table-count b))
-       (loop for label being the hash-keys of a using (hash-value address)
-             always (eql address (gethash label b)))))
+(defstruct (site (:constructor make-site (kind item &optional bytes (size 0) records)))
+  "A place in the program that LAYOUT-ROUND gives an address.  KIND is :label, :align, :data,
+:instruction, or what an item becomes once it has been encoded: :relative, an instruction whose only
+address is a displacement from its end, :bytes, which no address can change, or :run, a sequence of
+those."
+  (kind nil)
+  (item nil)                            ; the program item, a label's cell or a run's sites, last first
+  (bytes nil)
+  (size 0)
+  (records nil)                         ; relocations, relative to the site
+  (offset 0)                            ; the displacement of a :relative site: where it is,
+  (width 0)                             ; its size,
+  (target nil)                          ; the cell of the label it leads to
+  (addend 0))                           ; and the constant added to that address
 
-(defun layout-instruction (entry floor cache)
-  "Specialize the private normalized ENTRY after its first encoding. Only
+(defun settle! (site bytes records)
+  "Give SITE its encoding for this round."
+  (setf (site-bytes site) bytes
+        (site-size site) (length bytes)
+        (site-records site) records))
+
+(defun layout-instruction (site cache)
+  "Encode the instruction at SITE, no shorter than before, and specialize the site. Only
 position-independent bytes can be shared between instruction sites."
-  (let* ((item (second entry))
-         (cached (gethash item cache))
-         (*layout-dependent* nil))
-    (multiple-value-bind (bytes width label)
-        (or cached (assemble-instruction item floor))
-      (cond ((not *layout-dependent*)
-             (unless cached (setf (gethash item cache) bytes))
-             (setf (first entry) :bytes (second entry) bytes))
-            (width
-             (setf (first entry) :branch
-                   (cdr entry) (list item bytes width label))))
-      bytes)))
+  (let* ((item (site-item site))
+         (cached (gethash item cache)))
+    (if cached
+        (progn (settle! site (car cached) (cdr cached))
+               (setf (site-kind site) :bytes))
+        (let ((*layout-dependent* nil))
+          (multiple-value-bind (bytes records reference) (assemble-instruction item (site-size site))
+            (settle! site bytes records)
+            (cond ((not *layout-dependent*)
+                   (setf (gethash item cache) (cons bytes records)
+                         (site-kind site) :bytes))
+                  (reference
+                   (destructuring-bind (offset width label addend) reference
+                     (setf (site-kind site) :relative
+                           (site-offset site) offset
+                           (site-width site) width
+                           (site-target site) (label-cell label)
+                           (site-addend site) addend)))))))))
 
-(defun layout-branch (entry cache)
-  "Patch a site's private branch bytes. Layout never shrinks an instruction,
-so only an out-of-range displacement requires template selection again."
-  (destructuring-bind (kind item bytes width label) entry
-    (declare (ignore kind item))
-    (let* ((size (length bytes))
-           (delta (- (label-value label) (+ *assembler-pc* size))))
-      (if (signed-fits? delta width)
-          (progn
-            (dotimes (i width)
-              (setf (aref bytes (+ (- size width) i)) (ldb (byte 8 (* i 8)) delta)))
-            bytes)
-          (layout-instruction entry size cache)))))
+(defun site-displacement (site pc)
+  "The displacement that the :relative SITE needs at PC."
+  (- (+ (or (car (site-target site)) pc) (site-addend site))
+     (+ pc (site-size site))))
 
-(defun assembler-pass (entries origin floors cache)
-  "Encodes ENTRIES.  Returns (values label-table byte-vectors relocations), where each
-relocation is (offset label kind) relative to ORIGIN."
-  (let ((table (make-hash-table :test #'eq))
-        (pieces '())
+(defun layout-relative (site cache)
+  "Select a template again only if the displacement is out of range. EMIT-SITES stores it."
+  (unless (signed-fits? (site-displacement site *assembler-pc*) (site-width site))
+    (layout-instruction site cache)))
+
+(defun layout-data (site)
+  "Encode the data at SITE. Bytes that do not depend on label addresses serve every later round."
+  (let ((*layout-dependent* nil))
+    (multiple-value-bind (bytes records) (data-bytes (site-item site))
+      (settle! site bytes records)
+      (unless *layout-dependent*
+        (setf (site-kind site) :bytes)))))
+
+(defun layout-round (sites origin cache)
+  "Lay SITES out from ORIGIN, using the label addresses of the previous round, the CAR of each
+label's cell, and leaving the new ones in the CDR.  Returns true if any address changed."
+  (let ((*assembler-pc* origin)
+        (changed? nil))
+    (dolist (site sites changed?)
+      (ecase (site-kind site)
+        ((:bytes :run) nil)
+        ((:label)
+         (let ((cell (site-item site)))
+           (unless (eql (car cell) *assembler-pc*) (setf changed? t))
+           (setf (cdr cell) *assembler-pc*)))
+        ((:relative) (layout-relative site cache))
+        ((:instruction) (layout-instruction site cache))
+        ((:data) (layout-data site))
+        ((:align) (settle! site (align-bytes (site-item site)) nil)))
+      (incf *assembler-pc* (site-size site)))))
+
+(defun merge-runs (sites)
+  "SITES with each sequence of :bytes sites replaced by one :run, so that later rounds pass over
+it in one step."
+  (let ((merged '())
+        (run nil))
+    (dolist (site sites (nreverse merged))
+      (cond ((not (eq (site-kind site) :bytes))
+             (setf run nil)
+             (push site merged))
+            (run
+             (push site (site-item run))
+             (incf (site-size run) (site-size site)))
+            (t
+             (setf run (make-site :run (list site) nil (site-size site)))
+             (push run merged))))))
+
+(defun emit-sites (sites origin)
+  "Returns the bytes of SITES, whose layout is final, and their relocations: (offset label kind),
+relative to ORIGIN."
+  (let ((result (make-array (let ((total 0))
+                              (dolist (site sites total) (incf total (site-size site))))
+                            :element-type '(unsigned-byte 8)))
         (relocations '())
-        (pc origin))
-    (loop for entry in entries
-          for i from 0
-          do (let* ((*assembler-pc* pc)
-                    (bytes (ecase (first entry)
-                             (:label (setf (gethash (second entry) table) pc)
-                              nil)
-                             ((:global :def :alias) nil)
-                             (:align (align-bytes entry))
-                             (:bytes (second entry))
-                             (:branch (layout-branch entry cache))
-                             (:data (data-bytes entry))
-                             (:instruction
-                              (layout-instruction entry (aref floors i) cache)))))
-               (when bytes
-                 (when (eq (first entry) :instruction)
-                   (setf (aref floors i) (max (aref floors i) (length bytes))))
-                 (dolist (record (and *fixup-records* (gethash bytes *fixup-records*)))
-                   (push (cons (+ (- pc origin) (first record)) (rest record)) relocations))
-                 (push bytes pieces)
-                 (incf pc (length bytes)))))
-    (values table (nreverse pieces) (sort relocations #'< :key #'first))))
+        (position 0))
+    (flet ((emit (site)
+             (when (site-bytes site)
+               (replace result (site-bytes site) :start1 position)
+               (dolist (record (site-records site))
+                 (push (cons (+ position (first record)) (rest record)) relocations))
+               (when (eq (site-kind site) :relative)
+                 (store-little-endian! result (+ position (site-offset site)) (site-width site)
+                                       (site-displacement site (+ origin position))))
+               (incf position (site-size site)))))
+      (dolist (site sites)
+        (if (eq (site-kind site) :run)
+            (dolist (part (reverse (site-item site))) (emit part))
+            (emit site))))
+    (values result (sort relocations #'< :key #'first))))
 
 (defun expand-data-item (item)
   "Expands the string conveniences (:data :ascii [label] string ...) and :asciz, which
@@ -885,56 +962,60 @@ addends."
          (*pic-mode* enforce-pic)
          (*layout-dependent* nil)
          (*assembler-relocatable* relocatable)
-         (*fixup-records* (and relocatable (make-hash-table :test #'eq)))
          (*assembler-externs* (let ((table (make-hash-table :test #'eq)))
                                 (loop for (label . address) in externs
-                                      do (setf (gethash label table) address))
+                                      do (setf (gethash label table) (list address)))
                                 table))
+         (*assembler-defined* (make-hash-table :test #'eq))
          (entries (let ((result nil))
                     (dolist (item program (nreverse result))
                       (dolist (expanded (expand-data-item item))
-                        (let ((entry (normalize-item expanded)))
-                          ;; Literal byte blocks (including embedded objects) never
-                          ;; need layout or fixups. Keep only one copy across passes.
-                          (push (if (and (eq (first entry) :data) (eq (second entry) :byte)
-                                         (every (lambda (x) (typep x '(unsigned-byte 8))) (cddr entry)))
-                                    (list :bytes (coerce (cddr entry) '(vector (unsigned-byte 8))))
-                                    entry)
-                                result))))))
+                        (push (normalize-item expanded) result)))))
          (cache (make-hash-table :test #'equal))
-         (floors (make-array (length entries) :initial-element 0))
-         (*assembler-defined* (make-hash-table :test #'eq))
-         (*assembler-labels* (make-hash-table :test #'eq)))
+         (labels '())
+         (sites '()))
     (dolist (entry entries)
-      (when (eq (first entry) :def)
-        (define-lap-constant (second entry) (third entry)))
-      (when (eq (first entry) :label)
-        (when (gethash (second entry) *assembler-defined*)
-          (assembly-failure "Label ~S defined twice" (second entry)))
-        (when (nth-value 1 (gethash (second entry) *assembler-externs*))
-          (assembly-failure "Label ~S is also an external symbol" (second entry)))
-        (setf (gethash (second entry) *assembler-defined*) t)))
-    (loop repeat 200
-          do (multiple-value-bind (table pieces relocations) (assembler-pass entries origin floors cache)
-               (when (labels-equal? table *assembler-labels*)
-                 (let ((result (make-array (reduce #'+ pieces :key #'length)
-                                           :element-type '(unsigned-byte 8)))
-                       (position 0))
-                   (dolist (piece pieces)
-                     (replace result piece :start1 position)
-                     (incf position (length piece)))
-                   (return-from assemble-expanded
-                     (values result
-                             (sort (loop for label being the hash-keys of table
-                                           using (hash-value address)
-                                         collect (cons label address))
-                                   (lambda (a b)
-                                     (or (< (cdr a) (cdr b))
-                                         (and (= (cdr a) (cdr b))
-                                              (string< (car a) (car b))))))
-                             relocations))))
-               (setf *assembler-labels* table)))
-    (assembly-failure "Layout did not converge")))
+      (case (first entry)
+        ((:def) (define-lap-constant (second entry) (third entry)))
+        ((:label)
+         (let ((label (second entry))
+               (cell (list nil)))
+           (when (gethash label *assembler-defined*)
+             (assembly-failure "Label ~S defined twice" label))
+           (when (gethash label *assembler-externs*)
+             (assembly-failure "Label ~S is also an external symbol" label))
+           (setf (gethash label *assembler-defined*) cell)
+           (push (cons label cell) labels)
+           (push (make-site :label cell) sites)))
+        ((:align) (push (make-site :align entry) sites))
+        ((:data)
+         ;; Literal byte blocks (including embedded objects) never need layout or fixups.
+         (push (if (and (eq (second entry) :byte)
+                        (every (lambda (x) (typep x '(unsigned-byte 8))) (cddr entry)))
+                   (let ((bytes (coerce (cddr entry) '(vector (unsigned-byte 8)))))
+                     (make-site :bytes nil bytes (length bytes)))
+                   (make-site :data entry))
+               sites))
+        ((:instruction) (push (make-site :instruction (second entry)) sites))))
+    (setf labels (nreverse labels)
+          sites (nreverse sites))
+    (dotimes (round 200 (assembly-failure "Layout did not converge"))
+      (unless (layout-round sites origin cache)
+        (multiple-value-bind (bytes relocations) (emit-sites sites origin)
+          (return
+            (values bytes
+                    (sort (mapcar (lambda (entry) (cons (car entry) (cadr entry))) labels)
+                          (lambda (a b)
+                            (or (< (cdr a) (cdr b))
+                                (and (= (cdr a) (cdr b))
+                                     (string< (car a) (car b))))))
+                    relocations))))
+      (dolist (entry labels)
+        (let ((cell (cdr entry)))
+          (setf (car cell) (cdr cell))))
+      ;; The first round settles everything that does not depend on an address.
+      (when (zerop round)
+        (setf sites (merge-runs sites))))))
 
 (defun assemble-to-file (program pathname &key (origin 0) (if-exists :supersede)
                                             (enforce-pic *pic-mode*))

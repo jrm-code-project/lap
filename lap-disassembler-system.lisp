@@ -31,7 +31,7 @@
 (defun peek-modrm (context)
   (let ((cursor (context-cursor context)))
     (when (>= (cursor-position cursor) (cursor-end cursor))
-      (decode-fail))
+      (decode-truncated))
     (aref (cursor-bytes cursor) (cursor-position cursor))))
 
 (defun gpr-width (context)

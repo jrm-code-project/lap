@@ -21,11 +21,21 @@
           do (setf (gethash register table) index))
     table))
 
+(defparameter *register-classes*
+  (let ((table (make-hash-table :test #'eq)))
+    (maphash (lambda (register width) (setf (gethash register table) (list :r width)))
+             *register-widths*)
+    table)
+  "The OPERAND-CLASS of every register, shared by the shape keys that mention it.")
+
 (defun register-index (register)
   (gethash register *register-indexes*))
 
 (defun named? (object name)
-  (and (symbolp object) object (string= (symbol-name object) name)))
+  (and (symbolp object) object
+       (let ((symbol-name (symbol-name object)))
+         ;; Most symbols differ in length, which costs less to find out than STRING=.
+         (and (= (length symbol-name) (length name)) (string= symbol-name name)))))
 
 (defun memory-form? (object)
   (and (consp object) (named? (car object) "@")))
@@ -58,8 +68,8 @@ program is gone."
 
 (defun constant-operator? (operator)
   "Recognize only the Common Lisp operators allowed in integer expressions."
-  (and (member operator '(+ - * / floor ceiling round truncate mod rem
-                          1+ 1- ash logand logior logxor lognot)) t))
+  (case operator
+    ((+ - * / floor ceiling round truncate mod rem 1+ 1- ash logand logior logxor lognot) t)))
 
 (defun lisp-value-form? (form)
   "Recognize an explicit host Lisp expression without evaluating its body."
@@ -77,13 +87,16 @@ program is gone."
       (symbol-value-form? form)
       (and (constant-name? form) (nth-value 1 (gethash form *assembler-constants*)))
       (and (consp form) (constant-operator? (first form))
-           (proper-list-p form) (every #'constant-form? (rest form)))))
+           (proper-list-p form)
+           (let next ((arguments (rest form)))
+             (or (endp arguments)
+                 (and (constant-form? (first arguments)) (next (rest arguments))))))))
 
 (defun operand-class (operand)
-  (cond ((constant-form? operand) :i)
+  (cond ((and (symbolp operand) (gethash operand *register-classes*)))
+        ((constant-form? operand) :i)
         ((atom operand)
          (cond ((size-keyword? operand) operand)
-               ((register? operand) (list :r (register-width operand)))
                ((segment-register? operand) '(:r :segment))
                ((label? operand) :l)
                (t operand)))

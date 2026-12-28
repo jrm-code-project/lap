@@ -59,6 +59,22 @@
           (values instruction target (cursor-position cursor)))
       (error () nil))))
 
+(defun spec-rejected? (spec)
+  "True when no instruction starts with the prefixes and opcode of SPEC, so that probing its ModRM
+fields is pointless.  Decode only the head of the probe: a failure other than running out of bytes
+does not depend on the bytes that follow.  The VEX.vvvv values are those PROBE-TEMPLATE starts
+with.  A legacy one-byte opcode is never rejected, because the decoder looks past it for BND."
+  (destructuring-bind (kind lead map &rest rest) spec
+    (declare (ignore lead rest))
+    (flet ((rejected? (v)
+             (multiple-value-bind (bytes end) (probe-bytes spec :reg 0 0 v '())
+               (handler-case (progn (decode-instruction! (make-cursor bytes 0 end)) nil)
+                 (decode-truncated () nil)
+                 (error () t)))))
+      (if (eq kind :legacy)
+          (and (plusp map) (rejected? 0))
+          (every #'rejected? '(0 4 5))))))
+
 (defparameter *wrapper-opcodes*
   '(lock rep repe repne bnd addr32 notrack xacquire xrelease))
 
@@ -340,20 +356,41 @@ is just another register of a group already represented by its base opcode."
         (template-roles template) (template-vsib template) (template-disp8 template)
         (template-vvvv? template)))
 
+(defun redundant? (template rival)
+  "True if TEMPLATE only differs from RIVAL, found earlier, in mandatory prefixes that make it no
+shorter, so that RIVAL always wins.  Branches are exempt: their length decides what they reach."
+  (and (eq (template-kind template) :legacy)
+       (eq (template-kind rival) :legacy)
+       (<= (length (template-lead rival)) (length (template-lead template)))
+       (<= (template-w rival) (template-w template))
+       (not (find :rel (template-roles template) :key #'first))
+       (every (lambda (reader) (equal (funcall reader template) (funcall reader rival)))
+              (list #'template-map #'template-opcode #'template-mode #'template-reg-field
+                    #'template-rm-field #'template-roles #'template-vsib #'template-disp8))))
+
+(defun remove-redundant (templates)
+  "The TEMPLATES of one shape, in discovery order, without those that can never be chosen."
+  (nreverse (fold-left (lambda (kept template)
+                         (if (some (lambda (rival) (redundant? template rival)) kept)
+                             kept
+                             (cons template kept)))
+                       '() templates)))
+
 (defun build-template-tables ()
   (let ((table (make-hash-table :test #'equal))
         (seen (make-hash-table :test #'equal))
         (bare (make-hash-table :test #'equal)))
     (enumerate-specs
      (lambda (spec)
-       (probe-spec spec
-                   (lambda (template)
-                     (let ((signature (template-signature template)))
-                       (unless (gethash signature seen)
-                         (setf (gethash signature seen) t)
-                         (push template (gethash (template-key template) table))))))))
+       (unless (spec-rejected? spec)
+         (probe-spec spec
+                     (lambda (template)
+                       (let ((signature (template-signature template)))
+                         (unless (gethash signature seen)
+                           (setf (gethash signature seen) t)
+                           (push template (gethash (template-key template) table)))))))))
     (maphash (lambda (key templates)
-               (setf (gethash key table) (nreverse templates))
+               (setf (gethash key table) (remove-redundant (nreverse templates)))
                (pushnew key (gethash (bare-key key) bare) :test #'equal))
              table)
     (values table bare)))

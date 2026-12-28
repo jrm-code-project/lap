@@ -12,8 +12,15 @@
 
 (define-condition decode-failure (error) ())
 
+(define-condition decode-truncated (decode-failure) ()
+  (:documentation "The bytes ran out before the instruction was complete. Any other DECODE-FAILURE
+rejects the bytes read so far, whatever follows them."))
+
 (defun decode-fail ()
   (error 'decode-failure))
+
+(defun decode-truncated ()
+  (error 'decode-truncated))
 
 (defstruct (cursor (:constructor make-cursor (bytes position end)))
   (bytes nil :read-only t)
@@ -22,7 +29,7 @@
 
 (defun fetch-byte! (cursor)
   (when (>= (cursor-position cursor) (cursor-end cursor))
-    (decode-fail))
+    (decode-truncated))
   (prog1 (aref (cursor-bytes cursor) (cursor-position cursor))
     (incf (cursor-position cursor))))
 
@@ -112,7 +119,7 @@
 (defun peek-mod (context)
   (let ((cursor (context-cursor context)))
     (when (>= (cursor-position cursor) (cursor-end cursor))
-      (decode-fail))
+      (decode-truncated))
     (ldb (byte 2 6) (aref (cursor-bytes cursor) (cursor-position cursor)))))
 
 (defvar *vsib-width* nil

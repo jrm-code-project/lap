@@ -669,3 +669,71 @@
   (fiveam:is (equal '(#xE8 0 0 0 0 #xEB 0 #x74 0)
                     (asm '(call :a) :a '(jmp :b) :b '(je :c) :c))))
 
+
+(fiveam:test (rejected-specs :suite lap-suite)
+  "SPEC-REJECTED? only skips opcodes that no probe can decode."
+  (let ((count 0)
+        (missed '()))
+    (enumerate-specs
+     (lambda (spec)
+       (when (spec-rejected? spec)
+         (incf count)
+         ;; probing them all takes a second; a stride prime to the enumeration samples every map
+         (when (zerop (mod count 11))
+           (probe-spec spec (lambda (template) (push (template-key template) missed)))))))
+    (fiveam:is (plusp count))
+    (fiveam:is (null missed))))
+
+(fiveam:test (redundant-templates :suite lap-suite)
+  "A prefix that only lengthens an encoding makes no candidate, except for a branch."
+  (ensure-templates!)
+  (fiveam:is (equal '(nil) (mapcar #'template-lead
+                                   (gethash (shape-key 'mov '(:rax (@ :rbx))) *templates*))))
+  (maphash (lambda (key templates)
+             (declare (ignore key))
+             (let next ((remaining templates))
+               (when remaining
+                 (when (some (rcurry #'redundant? (first remaining)) (rest remaining))
+                   (fiveam:fail "Redundant template for ~S" (template-key (first remaining))))
+                 (next (rest remaining)))))
+           *templates*))
+
+(fiveam:test (layout-rounds :suite lap-suite)
+  "Each branch reaches over the next one, and is short only while that one is. The last is long,
+so one more grows in each round. Every displacement must lead to its label in the end, and the
+program must survive."
+  (let* ((count 40)
+         (names (loop for i below (+ count 2) collect (make-symbol (format nil "N~D" i))))
+         (program (append (loop for (here nil there) on names
+                                for i from 1 to count
+                                append `(,here (jne ,there)
+                                               (:data :byte ,@(make-list (if (= i count) 200 62)
+                                                                         :initial-element #x90))))
+                          (last names 2)
+                          `((lea :rax (@ (+ :rip ,(first names) 4)))
+                            (:align 16)
+                            (:data :dword (:diff ,(second names) ,(first names)) 7))))
+         (copy (copy-tree program))
+         (origin #x1000))
+    (multiple-value-bind (code labels) (assemble program :origin origin)
+      (fiveam:is (equal copy program))
+      (let ((targets '())
+            (sizes '()))
+        (map-instructions (lambda (instruction start end target)
+                            (when (eq (first instruction) 'jne)
+                              (push target targets)
+                              (push (- end start) sizes)))
+                          code)
+        (fiveam:is (= count (count 6 sizes)) "every branch has grown")
+        (fiveam:is (equal (mapcar (lambda (name) (- (cdr (assoc name labels)) origin)) (cddr names))
+                          (nreverse targets))))
+      (fiveam:is (equalp code (assemble program :origin origin))))))
+
+(fiveam:test (relative-tables :suite lap-suite)
+  "Each (:rel label) counts from the end of its own dword."
+  (let ((code (assemble `(:top (:data :dword ,@(make-list 2000 :initial-element '(:rel :top)))))))
+    (fiveam:is (= 8000 (length code)))
+    (fiveam:is (loop for start from 0 below 8000 by 4
+                     always (= (- (+ start 4))
+                               (sign-extend (little-endian (coerce (subseq code start (+ start 4)) 'list) 0 4)
+                                            32))))))
